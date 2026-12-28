@@ -9,6 +9,9 @@ import { formatDateUS, getMonthGridDays, timeStringToMinutes, normalizeTimeStrin
 import { VEHICLE_LABELS, isQuoteOnly } from '@/lib/vehicles'
 import MileTierEditor from '@/components/admin/MileTierEditor'
 import BookingPausesPanel from '@/components/admin/BookingPausesPanel'
+import DriversPanel from '@/components/admin/DriversPanel'
+import TripAssignmentModal from '@/components/admin/TripAssignmentModal'
+import type { CommissionRate, Driver, Leg, TripAssignment, Vehicle } from '@/lib/driverSplit'
 import { CalendarDatePicker, CalendarRangeFilter } from '@/components/CalendarPicker'
 import { useToast } from '@/components/ui/Toast'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
@@ -63,16 +66,6 @@ interface Booking {
   service_detail?: string | null
 }
 
-interface Driver {
-  id: string
-  name: string
-  phone: string
-  vehicle_type: string
-  license_plate: string
-  status: string
-}
-
-
 interface RoutePricing {
   id: string
   hotel_slug: string
@@ -126,6 +119,7 @@ interface Lead {
   amount_remaining?: number
   trip_type?: string
   assigned_driver_id?: string | null
+  outbound_amount?: number | null
   airline?: string
   flight_number?: string
   meeting_type?: string
@@ -522,21 +516,13 @@ export default function AdminPage() {
   const [loadingBookings, setLoadingBookings] = useState(false)
   const [drivers, setDrivers] = useState<Driver[]>([])
   const [salesAgents, setSalesAgents] = useState<SalesAgent[]>([])
-  const [loadingDrivers, setLoadingDrivers] = useState(false)
+  const [vehicles, setVehicles] = useState<Vehicle[]>([])
+  const [commissionRates, setCommissionRates] = useState<CommissionRate[]>([])
+  const [tripAssignments, setTripAssignments] = useState<TripAssignment[]>([])
+  const [assigningLeadId, setAssigningLeadId] = useState<string | null>(null)
 
   const [qrSlug, setQrSlug] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
-
-  const [showDriverForm, setShowDriverForm] = useState(false)
-  const [editingDriver, setEditingDriver] = useState<Driver | null>(null)
-  const [savingDriver, setSavingDriver] = useState(false)
-  const [newDriver, setNewDriver] = useState({
-    name: '',
-    phone: '',
-    vehicle_type: 'sedan_suv',
-    license_plate: '',
-    status: 'available'
-  })
 
   const [calendarMonth, setCalendarMonth] = useState(() => { const d = new Date(); d.setDate(1); return d })
   // Dispatch loads its own trip-date window: the global `leads` list only
@@ -1203,6 +1189,15 @@ export default function AdminPage() {
     return res.json() as Promise<Driver[]>
   }
 
+  async function fetchAdminList<T>(pw: string, path: string): Promise<T[]> {
+    const res = await fetch(`/api/admin/${path}?t=${Date.now()}`, {
+      headers: { authorization: `Bearer ${pw}` },
+      cache: 'no-store'
+    })
+    if (!res.ok) return []
+    return res.json() as Promise<T[]>
+  }
+
   async function fetchSalesAgents(pw: string) {
     const res = await fetch(`/api/admin/sales-agents?t=${Date.now()}`, {
       headers: { authorization: `Bearer ${pw}` },
@@ -1462,7 +1457,7 @@ export default function AdminPage() {
     let bp: BasePrice[] = []
 
     try {
-      const [bData, rData, lData, cData, dData, bpData, psData, rvData, stayData, dcData, saData] = await Promise.all([
+      const [bData, rData, lData, cData, dData, bpData, psData, rvData, stayData, dcData, saData, vhData, crData, taData] = await Promise.all([
         fetchBookings(pw),
         fetchRoutes(pw),
         fetchLeads(pw),
@@ -1473,7 +1468,10 @@ export default function AdminPage() {
         fetchReviews(pw),
         fetchStayData(pw),
         fetchDiscountCodes(pw),
-        fetchSalesAgents(pw)
+        fetchSalesAgents(pw),
+        fetchAdminList<Vehicle>(pw, 'vehicles'),
+        fetchAdminList<CommissionRate>(pw, 'commission-rates'),
+        fetchAdminList<TripAssignment>(pw, 'trip-assignments')
       ])
 
       setBookings(bData)
@@ -1482,6 +1480,9 @@ export default function AdminPage() {
       setClients(cData)
       setDrivers(dData)
       setSalesAgents(saData)
+      setVehicles(vhData)
+      setCommissionRates(crData)
+      setTripAssignments(taData)
       setBasePrices(bpData)
       if (psData) { setPricingSettings(psData); setEditPricingSettings(psData) }
       setReviews(rvData)
@@ -1533,12 +1534,14 @@ export default function AdminPage() {
   async function refreshData(pw: string) {
     setIsRefreshing(true)
     try {
-      const [bData, lData, cData, rvData] = await Promise.all([
+      const [bData, lData, cData, rvData, taData] = await Promise.all([
         fetchBookings(pw),
         fetchLeads(pw),
         fetchClients(pw),
         fetchReviews(pw),
+        fetchAdminList<TripAssignment>(pw, 'trip-assignments'),
       ])
+      setTripAssignments(taData)
       setBookings(bData)
       setLeads(lData)
       setClients(cData)
@@ -2184,7 +2187,7 @@ export default function AdminPage() {
   // Everything the driver needs for the job in one WhatsApp message, so
   // nobody has to call the office for the passenger count, flight, etc.
   // Empty fields are left out.
-  const buildDriverMessage = (l: Lead, driverName: string) => {
+  const buildDriverMessage = (l: Lead, driverName: string, legs: Leg[]) => {
     const line = (label: string, value: unknown) =>
       value === undefined || value === null || value === '' || value === 0 ? null : `${label}: ${value}`
     const isWatercraft = l.service_type && l.service_type !== 'transport'
@@ -2205,14 +2208,19 @@ export default function AdminPage() {
           '',
           line('Passenger', l.customer_name),
           line('Passenger phone', l.customer_phone),
-          line('Trip', l.trip_type === 'round-trip' ? 'Round trip' : 'One way'),
-          '',
-          '*Outbound*',
-          line('Date', formatDateUS(l.date)),
-          line('Time', l.time),
-          line('Pickup', l.pickup),
-          line('Dropoff', l.destination),
-          ...(l.trip_type === 'round-trip' && l.return_date
+          line('Trip', legs.length === 2 ? 'Round trip' : 'One way'),
+          // Only the legs this driver covers: the other one may be someone else's.
+          ...(legs.includes('outbound')
+            ? [
+                '',
+                '*Outbound*',
+                line('Date', formatDateUS(l.date)),
+                line('Time', l.time),
+                line('Pickup', l.pickup),
+                line('Dropoff', l.destination),
+              ]
+            : []),
+          ...(legs.includes('return') && l.return_date
             ? [
                 '',
                 '*Return*',
@@ -2353,86 +2361,25 @@ export default function AdminPage() {
     })
   }
 
-  /* -- Driver CRUD -- */
+  /* -- Trip assignments (one per leg) -- */
 
-  async function handleSaveDriver() {
-    setSavingDriver(true)
-    try {
-      if (editingDriver) {
-        const res = await fetch('/api/admin/drivers', {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            authorization: `Bearer ${password}`
-          },
-          body: JSON.stringify({ ...newDriver, id: editingDriver.id })
-        })
-        if (res.ok) {
-          const { driver } = await res.json()
-          setDrivers(prev => prev.map(d => d.id === driver.id ? driver : d))
-        }
-      } else {
-        const res = await fetch('/api/admin/drivers', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            authorization: `Bearer ${password}`
-          },
-          body: JSON.stringify(newDriver)
-        })
-        if (res.ok) {
-          const { driver } = await res.json()
-          setDrivers(prev => [...prev, driver])
-        }
-      }
-      resetDriverForm()
-    } catch (err) {
-      console.error('Error saving driver:', err)
-    } finally {
-      setSavingDriver(false)
-    }
-  }
-
-  function handleEditDriver(driver: Driver) {
-    setEditingDriver(driver)
-    setNewDriver({
-      name: driver.name,
-      phone: driver.phone,
-      vehicle_type: driver.vehicle_type,
-      license_plate: driver.license_plate,
-      status: driver.status
-    })
-    setShowDriverForm(true)
-  }
-
-  async function handleDeleteDriver(id: string) {
-    if (!(await confirmDialog('Are you sure you want to remove this driver?', { danger: true }))) return
-    setSavingDriver(true)
-    try {
-      const res = await fetch(`/api/admin/drivers?id=${id}`, {
-        method: 'DELETE',
-        headers: { authorization: `Bearer ${password}` }
-      })
-      if (res.ok) {
-        setDrivers(prev => prev.filter(d => d.id !== id))
-      }
-    } catch (err) {
-      console.error('Error deleting driver:', err)
-    } finally {
-      setSavingDriver(false)
-    }
-  }
-
-  function resetDriverForm() {
-    setShowDriverForm(false)
-    setEditingDriver(null)
-    setNewDriver({
-      name: '',
-      phone: '',
-      vehicle_type: 'sedan_suv',
-      license_plate: '',
-      status: 'available'
-    })
+  const assignmentsByLead = useMemo(() => {
+    const map = new Map<string, TripAssignment[]>()
+    tripAssignments.forEach(a => map.set(a.lead_id, [...(map.get(a.lead_id) || []), a]))
+    return map
+  }, [tripAssignments])
+  const assignmentFor = (leadId: string, leg: Leg) => assignmentsByLead.get(leadId)?.find(a => a.leg === leg)
+  const assigneeName = (a: TripAssignment | undefined) =>
+    !a ? null : a.provider === 'uber' ? 'Uber' : drivers.find(d => d.id === a.driver_id)?.name.trim() || 'Driver'
+  // Uber counts as covered; a round trip needs both legs covered.
+  const isFullyAssigned = (l: { id: string; trip_type?: string }) =>
+    !!assignmentFor(l.id, 'outbound') && (l.trip_type !== 'round-trip' || !!assignmentFor(l.id, 'return'))
+  const assignmentSummary = (l: { id: string; trip_type?: string }) => {
+    const out = assigneeName(assignmentFor(l.id, 'outbound'))
+    if (l.trip_type !== 'round-trip') return out || 'Assign driver'
+    const ret = assigneeName(assignmentFor(l.id, 'return'))
+    if (!out && !ret) return 'Assign drivers'
+    return out === ret ? out! : `${out || 'Unassigned'} / ${ret || 'Unassigned'}`
   }
 
   /* -- Status Badge -- */
@@ -2569,8 +2516,8 @@ export default function AdminPage() {
       if (!inRange) return false
     }
     if (bookingsVehicleFilter !== 'all' && b.vehicle_type !== bookingsVehicleFilter) return false;
-    if (bookingsDriverFilter === 'assigned' && !b.assigned_driver_id) return false;
-    if (bookingsDriverFilter === 'unassigned' && b.assigned_driver_id) return false;
+    if (bookingsDriverFilter === 'assigned' && !isFullyAssigned(b)) return false;
+    if (bookingsDriverFilter === 'unassigned' && isFullyAssigned(b)) return false;
     const term = bookingsSearch.toLowerCase()
     return (
       (b.customer_name || '').toLowerCase().includes(term) ||
@@ -3035,7 +2982,7 @@ export default function AdminPage() {
                 >
                   <div className="flex items-center gap-4">
                     <div className="w-10 h-10 rounded-full flex items-center justify-center bg-yellow-500/10 text-yellow-400">
-                      <span className="font-bold">{bookings.filter(b => !b.assigned_driver_id).length}</span>
+                      <span className="font-bold">{bookings.filter(b => !isFullyAssigned(b)).length}</span>
                     </div>
                     <div>
                       <p className="font-bold text-white text-sm">Unassigned Trips</p>
@@ -5362,36 +5309,19 @@ export default function AdminPage() {
                         className="w-[150px]"
                       />
 
-                      <Select
-                        ariaLabel="Assigned driver"
-                        size="sm"
-                        value={l.assigned_driver_id || ''}
-                        onChange={(v) => updateLead(l.id, { assigned_driver_id: v || null })}
-                        options={[
-                          { value: '', label: 'Unassigned' },
-                          ...drivers.map((d) => ({ value: d.id, label: d.name })),
-                        ]}
-                        tone={
-                          l.assigned_driver_id
-                            ? { bg: '#B8960C15', fg: 'var(--gold-light)', border: '#B8960C40' }
-                            : DEFAULT_STATUS_TONE
-                        }
-                        className="w-[150px]"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => setAssigningLeadId(l.id)}
+                        title="Assign a driver or Uber"
+                        className="w-[150px] truncate text-left px-2.5 py-1.5 rounded-lg text-[11px] font-bold hover:brightness-125 transition-all"
+                        style={assignmentsByLead.has(l.id)
+                          ? { background: '#B8960C15', color: 'var(--gold-light)', border: '1px solid #B8960C40' }
+                          : { background: DEFAULT_STATUS_TONE.bg, color: DEFAULT_STATUS_TONE.fg, border: `1px solid ${DEFAULT_STATUS_TONE.border}` }}
+                      >
+                        {assignmentSummary(l)}
+                      </button>
 
                       <div className="flex items-center gap-2 mt-0.5">
-                        {l.assigned_driver_id && drivers.find(d => d.id === l.assigned_driver_id)?.phone && (
-                          <Button
-                            variant="success"
-                            size="sm"
-                            onClick={() => {
-                              const driver = drivers.find(d => d.id === l.assigned_driver_id);
-                              if (driver) openWhatsApp(driver.phone, buildDriverMessage(l, driver.name));
-                            }}
-                          >
-                            Notify Driver
-                          </Button>
-                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -5996,162 +5926,17 @@ export default function AdminPage() {
 
         {/* ------- DRIVERS TAB ------- */}
         {activeTab === 'drivers' && (
-          <div className="flex flex-col gap-8">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-bold mb-1" style={{ fontFamily: 'Georgia, serif' }}>Drivers</h1>
-                <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Manage your fleet and personnel</p>
-              </div>
-              <button
-                onClick={() => setShowDriverForm(true)}
-                className="px-6 py-3 rounded-xl text-xs font-bold uppercase tracking-widest transition-all hover:brightness-110"
-                style={{ background: 'linear-gradient(135deg, var(--gold), var(--gold-light))', color: 'var(--bg-deep)' }}
-              >
-                + New Driver
-              </button>
-            </div>
-
-            {showDriverForm && (
-              <section className="p-6 rounded-2xl relative" style={{ background: 'var(--bg)', border: '1px solid var(--surface)' }}>
-                <button
-                  onClick={resetDriverForm}
-                  className="absolute top-6 right-6 text-[var(--text-muted)] hover:text-white transition-colors"
-                >
-                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <line x1="18" y1="6" x2="6" y2="18" />
-                    <line x1="6" y1="6" x2="18" y2="18" />
-                  </svg>
-                </button>
-                <h2 className="text-lg font-bold mb-6 text-white">{editingDriver ? 'Edit Driver' : 'New Driver'}</h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-                  <div>
-                    <label className="block text-xs uppercase tracking-wider text-[var(--text-muted)] mb-2 font-bold">Driver Name</label>
-                    <input
-                      type="text"
-                      value={newDriver.name}
-                      onChange={e => setNewDriver(p => ({ ...p, name: e.target.value }))}
-                      className="w-full px-4 py-3 rounded-xl outline-none text-sm focus:border-[var(--gold)]"
-                      style={{ background: 'var(--bg-deep)', border: '1px solid var(--surface-alt)', color: 'white' }}
-                      placeholder="John Doe"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs uppercase tracking-wider text-[var(--text-muted)] mb-2 font-bold">Phone Number</label>
-                    <input
-                      type="text"
-                      value={newDriver.phone}
-                      onChange={e => setNewDriver(p => ({ ...p, phone: e.target.value }))}
-                      className="w-full px-4 py-3 rounded-xl outline-none text-sm focus:border-[var(--gold)]"
-                      style={{ background: 'var(--bg-deep)', border: '1px solid var(--surface-alt)', color: 'white' }}
-                      placeholder="1234567890"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs uppercase tracking-wider text-[var(--text-muted)] mb-2 font-bold">Vehicle Type</label>
-                    <select
-                      value={newDriver.vehicle_type}
-                      onChange={e => setNewDriver(p => ({ ...p, vehicle_type: e.target.value }))}
-                      className="w-full px-4 py-3 rounded-xl outline-none text-sm focus:border-[var(--gold)]"
-                      style={{ background: 'var(--bg-deep)', border: '1px solid var(--surface-alt)', color: 'white' }}
-                    >
-                      {Object.entries(VEHICLE_LABELS).map(([val, label]) => (
-                        <option key={val} value={val}>{label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs uppercase tracking-wider text-[var(--text-muted)] mb-2 font-bold">License Plate</label>
-                    <input
-                      type="text"
-                      value={newDriver.license_plate}
-                      onChange={e => setNewDriver(p => ({ ...p, license_plate: e.target.value }))}
-                      className="w-full px-4 py-3 rounded-xl outline-none text-sm focus:border-[var(--gold)]"
-                      style={{ background: 'var(--bg-deep)', border: '1px solid var(--surface-alt)', color: 'white' }}
-                      placeholder="ABC-123"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs uppercase tracking-wider text-[var(--text-muted)] mb-2 font-bold">Status</label>
-                    <select
-                      value={newDriver.status}
-                      onChange={e => setNewDriver(p => ({ ...p, status: e.target.value }))}
-                      className="w-full px-4 py-3 rounded-xl outline-none text-sm focus:border-[var(--gold)]"
-                      style={{ background: 'var(--bg-deep)', border: '1px solid var(--surface-alt)', color: 'white' }}
-                    >
-                      <option value="available">Available</option>
-                      <option value="on_trip">On Trip</option>
-                      <option value="off_duty">Off Duty</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    onClick={handleSaveDriver}
-                    disabled={savingDriver || !newDriver.name || !newDriver.phone}
-                    className="px-8 py-3 rounded-xl text-xs font-bold uppercase tracking-widest transition-all disabled:opacity-50 hover:brightness-110"
-                    style={{ background: 'linear-gradient(135deg, var(--gold), var(--gold-light))', color: 'var(--bg-deep)' }}
-                  >
-                    {savingDriver ? 'Saving...' : 'Save Driver'}
-                  </button>
-                </div>
-              </section>
-            )}
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {drivers.length === 0 && !loadingDrivers && (
-                <div className="col-span-full p-10 text-center rounded-2xl" style={{ border: '1px dashed var(--border-soft)' }}>
-                  <p className="text-[var(--text-muted)] mb-4">No drivers registered yet.</p>
-                </div>
-              )}
-              {drivers.map(driver => (
-                <div key={driver.id} className="rounded-2xl p-6 relative group" style={{ background: 'var(--bg)', border: '1px solid var(--surface)' }}>
-                  <div className="absolute top-4 right-4 flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                    <button onClick={() => handleEditDriver(driver)} className="p-2 bg-[#222] text-[var(--text-muted)] hover:text-white rounded-lg transition-colors">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
-                      </svg>
-                    </button>
-                    <button onClick={() => handleDeleteDriver(driver.id)} className="p-2 bg-[#222] text-[var(--text-muted)] hover:text-red-400 rounded-lg transition-colors">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M3 6h18" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                      </svg>
-                    </button>
-                  </div>
-                  
-                  <div className="flex items-center gap-4 mb-4">
-                    <div className="w-12 h-12 rounded-full flex items-center justify-center bg-[#222] border border-[var(--border-soft)]">
-                      <IconDrivers />
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-white text-lg">{driver.name}</h3>
-                      <p className="text-xs text-[var(--text-muted)]">{driver.phone}</p>
-                    </div>
-                  </div>
-                  
-                  <div className="grid grid-cols-2 gap-4 mt-6">
-                    <div>
-                      <p className="text-[10px] uppercase font-bold text-[var(--text-faint)] tracking-wider mb-1">Vehicle</p>
-                      <p className="text-sm text-[#ddd]">{VEHICLE_LABELS[driver.vehicle_type] || driver.vehicle_type}</p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] uppercase font-bold text-[var(--text-faint)] tracking-wider mb-1">Plate</p>
-                      <p className="text-sm text-[#ddd] uppercase">{driver.license_plate}</p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] uppercase font-bold text-[var(--text-faint)] tracking-wider mb-1">Status</p>
-                      <span className="text-xs px-2 py-1 rounded border capitalize" style={{
-                        borderColor: driver.status === 'available' ? '#166534' : driver.status === 'on_trip' ? '#854d0e' : '#3f3f46',
-                        color: driver.status === 'available' ? '#4ade80' : driver.status === 'on_trip' ? '#facc15' : '#a1a1aa',
-                        background: driver.status === 'available' ? '#052e16' : driver.status === 'on_trip' ? '#422006' : '#18181b'
-                      }}>
-                        {driver.status.replace('_', ' ')}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <DriversPanel
+            password={password}
+            drivers={drivers}
+            vehicles={vehicles}
+            rates={commissionRates}
+            onDriverSaved={(d) => setDrivers(prev => [...prev.filter(x => x.id !== d.id), d].sort((a, b) => a.name.localeCompare(b.name)))}
+            onVehicleSaved={(v) => setVehicles(prev => [...prev.filter(x => x.id !== v.id), v].sort((a, b) => a.name.localeCompare(b.name)))}
+            onRatesSaved={setCommissionRates}
+            notify={toast}
+            confirm={confirmDialog}
+          />
         )}
 
         {/* ------- COMMISSIONS CALENDAR TAB ------- */}
@@ -6471,7 +6256,7 @@ export default function AdminPage() {
                 const completedLeads = groupLegs.filter(g => g.lead.trip_completed)
 
                 const renderTripRow = ({ lead, date: legDate, time: legTime, isReturn }: DispatchLeg) => {
-                  const driver = drivers.find(d => d.id === lead.assigned_driver_id)
+                  const assignee = assigneeName(assignmentFor(lead.id, isReturn ? 'return' : 'outbound'))
                   const legFrom = isReturn ? (lead.return_pickup || lead.destination) : lead.pickup
                   const legTo = isReturn ? (lead.return_destination || lead.pickup) : lead.destination
                   const statusLabel = LEAD_STATUS_OPTIONS.find(o => o.value === lead.status)?.label || (lead.status === 'hotel_b2b' ? 'Hotel B2B' : lead.status)
@@ -6500,16 +6285,17 @@ export default function AdminPage() {
                         </button>
                       </div>
                       <div className="text-right shrink-0">
-                        {driver ? (
-                          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-[var(--gold)] bg-[#B8960C]/10 text-[var(--gold-light)] text-xs font-bold">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></svg>
-                            {driver.name}
-                          </div>
-                        ) : (
-                          <span className="inline-block px-3 py-1 rounded-full border border-[var(--border-soft)] bg-[#222] text-[var(--text-muted)] text-xs font-bold">
-                            UNASSIGNED
-                          </span>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setAssigningLeadId(lead.id)}
+                          title="Assign a driver or Uber"
+                          className="px-3 py-1.5 rounded-full border text-xs font-bold hover:brightness-125 transition-all"
+                          style={assignee
+                            ? { borderColor: 'var(--gold)', background: 'rgba(184,150,12,0.1)', color: 'var(--gold-light)' }
+                            : { borderColor: 'var(--border-soft)', background: '#222', color: 'var(--text-muted)' }}
+                        >
+                          {assignee || 'Assign'}
+                        </button>
                       </div>
                     </div>
                   )
@@ -6537,72 +6323,6 @@ export default function AdminPage() {
                  <div className="p-10 text-center rounded-2xl" style={{ border: '1px dashed var(--border-soft)' }}>
                  <p className="text-[var(--text-muted)]">No active trips to dispatch.</p>
                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* ------- ASSIGN DRIVERS TAB ------- */}
-        {(activeTab as string) === 'assign' && (
-          <div className="flex flex-col gap-8">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-bold mb-1" style={{ fontFamily: 'Georgia, serif' }}>Available to Talk?</h1>
-                <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Assign drivers to promotional and pending trips</p>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-6">
-              {leads.filter(l => l.status === 'pending_assignment').length === 0 ? (
-                <div className="p-10 text-center rounded-2xl" style={{ border: '1px dashed var(--border-soft)' }}>
-                  <p className="text-[var(--text-muted)]">No pending assignments. All trips are dispatched.</p>
-                </div>
-              ) : (
-                leads.filter(l => l.status === 'pending_assignment').map(lead => {
-                  const message = `Hello, are you available for a trip?\n\n*Route:* ${lead.pickup} to ${lead.destination}\n*Date:* ${lead.date}\n*Time:* ${lead.time}\n*Passengers:* ${lead.passengers}\n*Vehicle:* ${VEHICLE_LABELS[lead.vehicle_type] || lead.vehicle_type}`;
-                  const waLink = `https://wa.me/?text=${encodeURIComponent(message)}`;
-
-                  return (
-                    <div key={lead.id} className="p-6 rounded-xl flex flex-col sm:flex-row gap-6 items-start sm:items-center justify-between" style={{ background: 'var(--bg)', border: '1px solid var(--surface)' }}>
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center gap-3">
-                          <span className="text-xs font-bold bg-[#B8960C]/20 text-[var(--gold-light)] px-2 py-1 rounded border border-[#B8960C]/30 uppercase tracking-wider">NEEDS DRIVER</span>
-                          <p className="text-white font-bold text-lg">{lead.customer_name}</p>
-                        </div>
-                        <p className="text-[var(--text-subtle)] text-sm"><span className="font-semibold text-[#ccc]">{formatDateUS(lead.date || '')} at {lead.time}</span></p>
-                        <p className="text-[var(--text-muted)] text-sm">{lead.pickup} <span className="mx-1">→</span> {lead.destination}</p>
-                        <p className="text-[var(--text-muted)] text-sm">{lead.passengers} passengers • {VEHICLE_LABELS[lead.vehicle_type] || lead.vehicle_type}</p>
-                      </div>
-
-                      <div className="flex flex-col gap-3 w-full sm:w-auto">
-                        <a href={waLink} target="_blank" rel="noopener noreferrer" className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-bold transition-all bg-[#128C7E] hover:bg-[#075E54] text-white">
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
-                          Ask Drivers
-                        </a>
-                        
-                        <div className="flex items-center gap-2">
-                          <select 
-                            className="bg-[var(--bg-deep)] border border-[var(--border-soft)] text-white text-sm rounded-lg px-3 py-2.5 flex-1 outline-none focus:border-[var(--gold)]"
-                            onChange={async (e) => {
-                              const driverId = e.target.value;
-                              if (driverId) {
-                                if (await confirmDialog('Are you sure you want to assign this driver? The trip will be moved to Confirmed Trips.')) {
-                                  updateLead(lead.id, { assigned_driver_id: driverId, status: 'paid' });
-                                }
-                                e.target.value = ""; // Reset
-                              }
-                            }}
-                          >
-                            <option value="">Assign Driver...</option>
-                            {drivers.map(d => (
-                              <option key={d.id} value={d.id}>{d.name} ({VEHICLE_LABELS[d.vehicle_type] || d.vehicle_type})</option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })
               )}
             </div>
           </div>
@@ -6660,6 +6380,39 @@ export default function AdminPage() {
             </section>
           </div>
         )}
+
+      {/* ASSIGN TRIP MODAL — who does each leg, from Dispatch or the Sales Pipeline */}
+            {(() => {
+              const lead = assigningLeadId && (leads.find(l => l.id === assigningLeadId) || dispatchLeads?.find(l => l.id === assigningLeadId))
+              if (!lead) return null
+              const own = assignmentsByLead.get(lead.id) || []
+              return (
+                <TripAssignmentModal
+                  key={lead.id}
+                  password={password}
+                  lead={lead}
+                  drivers={drivers}
+                  vehicles={vehicles}
+                  rates={commissionRates}
+                  assignments={own}
+                  onAssigned={(leg, a) => setTripAssignments(prev => {
+                    const rest = prev.filter(x => !(x.lead_id === lead.id && x.leg === leg))
+                    return a ? [...rest, a] : rest
+                  })}
+                  onOutboundAmount={(value) => {
+                    const apply = (l: Lead) => (l.id === lead.id ? { ...l, outbound_amount: value } : l)
+                    setLeads(prev => prev.map(apply))
+                    setDispatchLeads(prev => prev && prev.map(apply))
+                  }}
+                  onNotify={(driver) => {
+                    const legs = own.filter(a => a.driver_id === driver.id).map(a => a.leg)
+                    openWhatsApp(driver.phone, buildDriverMessage(lead, driver.name.trim(), legs))
+                  }}
+                  onClose={() => setAssigningLeadId(null)}
+                  notify={toast}
+                />
+              )
+            })()}
 
       {/* DAY RESERVATIONS MODAL — opened from the "+N more" link on a crowded calendar day */}
             {viewingDay && (() => {
