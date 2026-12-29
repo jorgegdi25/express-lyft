@@ -11,7 +11,8 @@ import MileTierEditor from '@/components/admin/MileTierEditor'
 import BookingPausesPanel from '@/components/admin/BookingPausesPanel'
 import DriversPanel from '@/components/admin/DriversPanel'
 import TripAssignmentModal from '@/components/admin/TripAssignmentModal'
-import type { CommissionRate, Driver, Leg, TripAssignment, Vehicle } from '@/lib/driverSplit'
+import TripProfitPanel from '@/components/admin/TripProfitPanel'
+import { money, UNSETTLED_LABELS, type CommissionRate, type Driver, type Leg, type TripAssignment, type UnsettledReason, type Vehicle } from '@/lib/driverSplit'
 import { CalendarDatePicker, CalendarRangeFilter } from '@/components/CalendarPicker'
 import { useToast } from '@/components/ui/Toast'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
@@ -113,7 +114,8 @@ interface Lead {
   return_time?: string
   return_pickup?: string | null
   return_destination?: string | null
-  trip_completed?: boolean
+  outbound_done?: boolean
+  return_done?: boolean
   amount_usd?: number
   amount_paid?: number
   amount_remaining?: number
@@ -174,7 +176,7 @@ interface Review {
 }
 
 
-type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
+type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'profit' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
 
 type SidebarItem = { key: TabKey; label: string; icon: React.ReactNode; getBadge?: () => number }
 
@@ -520,6 +522,8 @@ export default function AdminPage() {
   const [commissionRates, setCommissionRates] = useState<CommissionRate[]>([])
   const [tripAssignments, setTripAssignments] = useState<TripAssignment[]>([])
   const [assigningLeadId, setAssigningLeadId] = useState<string | null>(null)
+  const [olderLead, setOlderLead] = useState<Lead | null>(null)
+  const [profitRefresh, setProfitRefresh] = useState(0)
 
   const [qrSlug, setQrSlug] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
@@ -1980,7 +1984,7 @@ export default function AdminPage() {
         method: 'DELETE',
         headers: { authorization: `Bearer ${password}` },
       })
-      if (!res.ok) throw new Error('Failed to delete lead')
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || 'Failed to delete lead')
       setLeads((prev) => prev.filter((l) => l.id !== id))
       setDispatchLeads((prev) => prev && prev.filter((l) => l.id !== id))
       return true
@@ -2382,6 +2386,50 @@ export default function AdminPage() {
     return out === ret ? out! : `${out || 'Unassigned'} / ${ret || 'Unassigned'}`
   }
 
+  const legDone = (l: Lead, isReturn: boolean) => !!(isReturn ? l.return_done : l.outbound_done)
+
+  // Finishing a leg freezes what the company, the driver or Uber got from it.
+  async function setLegDone(lead: Lead, leg: Leg, done: boolean) {
+    const patch = (updates: Partial<Lead>) => {
+      const apply = (l: Lead) => (l.id === lead.id ? { ...l, ...updates } : l)
+      setLeads(prev => prev.map(apply))
+      setDispatchLeads(prev => prev && prev.map(apply))
+      setViewingLead(prev => prev && apply(prev))
+    }
+    const flag = leg === 'return' ? 'return_done' : 'outbound_done'
+    patch({ [flag]: done })
+    try {
+      const res = await fetch('/api/admin/trip-completion', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', authorization: `Bearer ${password}` },
+        body: JSON.stringify({ lead_id: lead.id, leg, done }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'Could not save')
+      if (data.settlement) {
+        const company = Number(data.settlement.company_amount)
+        toast(`Trip done. ${company < 0 ? `The company lost ${money(-company)}` : `The company earned ${money(company)}`}`, company < 0 ? 'info' : 'success')
+      } else if (data.unsettled) {
+        toast(`Trip done, but not counted yet: ${UNSETTLED_LABELS[data.unsettled as UnsettledReason]}`, 'info')
+        if (data.unsettled === 'no_assignment' || data.unsettled === 'no_cost') setAssigningLeadId(lead.id)
+      }
+    } catch (e: any) {
+      patch({ [flag]: !done })
+      toast(e.message, 'error')
+    }
+  }
+
+  // Trip Profit can point at a reservation older than the ones loaded here.
+  async function openTrip(leadId: string) {
+    if (!leads.some(l => l.id === leadId) && !dispatchLeads?.some(l => l.id === leadId)) {
+      const res = await fetch(`/api/leads?id=${leadId}`, { headers: { authorization: `Bearer ${password}` }, cache: 'no-store' })
+      const found = res.ok ? await res.json() : null
+      if (!found?.[0]) { toast('Could not open this reservation', 'error'); return }
+      setOlderLead(found[0])
+    }
+    setAssigningLeadId(leadId)
+  }
+
   /* -- Status Badge -- */
 
   function StatusBadge({ status }: { status: string }) {
@@ -2435,6 +2483,7 @@ export default function AdminPage() {
         { key: 'reviews', label: 'Reviews', icon: <IconReviews />, getBadge: () => reviews.filter(r => r.status === 'pending').length },
         { key: 'revenue', label: 'Revenue Dashboard', icon: <IconRevenue /> },
         { key: 'reports', label: 'Income Report', icon: <Receipt size={20} /> },
+        { key: 'profit', label: 'Trip Profit', icon: <DollarSign size={20} /> },
       ] as SidebarItem[]
     }
   ]
@@ -5939,6 +5988,17 @@ export default function AdminPage() {
           />
         )}
 
+        {/* ------- TRIP PROFIT TAB ------- */}
+        {activeTab === 'profit' && (
+          <TripProfitPanel
+            password={password}
+            refreshKey={`${profitRefresh}-${lastRefreshedAt}`}
+            onOpenTrip={openTrip}
+            notify={toast}
+            confirm={confirmDialog}
+          />
+        )}
+
         {/* ------- COMMISSIONS CALENDAR TAB ------- */}
         {activeTab === 'commissions' && (() => {
           // $2 per paid booking (transport or Stay), regardless of source —
@@ -6216,7 +6276,7 @@ export default function AdminPage() {
                                 (l.luggage_count ?? 0) > 0 ? `${l.luggage_count} bag(s)` : null,
                               ].filter(Boolean).join(' • ')}
                               className="text-left text-[10px] px-1.5 py-0.5 rounded truncate hover:brightness-125 transition-all"
-                              style={{ background: `${dot}20`, color: dot || 'var(--text-dim)', borderLeft: `2px solid ${dot}`, opacity: l.trip_completed ? 0.5 : 1 }}
+                              style={{ background: `${dot}20`, color: dot || 'var(--text-dim)', borderLeft: `2px solid ${dot}`, opacity: legDone(l, isReturnLeg) ? 0.5 : 1 }}
                             >
                               {isReturnLeg ? '↩ ' : ''}{(isReturnLeg ? l.return_time : l.time) || 'TBD'} {l.customer_name}
                             </button>
@@ -6252,32 +6312,33 @@ export default function AdminPage() {
 
                 if (groupLegs.length === 0) return null
 
-                const pendingLeads = groupLegs.filter(g => !g.lead.trip_completed)
-                const completedLeads = groupLegs.filter(g => g.lead.trip_completed)
+                const pendingLeads = groupLegs.filter(g => !legDone(g.lead, g.isReturn))
+                const completedLeads = groupLegs.filter(g => legDone(g.lead, g.isReturn))
 
                 const renderTripRow = ({ lead, date: legDate, time: legTime, isReturn }: DispatchLeg) => {
+                  const done = legDone(lead, isReturn)
                   const assignee = assigneeName(assignmentFor(lead.id, isReturn ? 'return' : 'outbound'))
                   const legFrom = isReturn ? (lead.return_pickup || lead.destination) : lead.pickup
                   const legTo = isReturn ? (lead.return_destination || lead.pickup) : lead.destination
                   const statusLabel = LEAD_STATUS_OPTIONS.find(o => o.value === lead.status)?.label || (lead.status === 'hotel_b2b' ? 'Hotel B2B' : lead.status)
                   return (
-                    <div key={lead.id + (isReturn ? '-return' : '')} className="p-4 rounded-lg flex items-center justify-between gap-3" style={{ background: 'var(--surface)', opacity: lead.trip_completed ? 0.55 : 1 }}>
+                    <div key={lead.id + (isReturn ? '-return' : '')} className="p-4 rounded-lg flex items-center justify-between gap-3" style={{ background: 'var(--surface)', opacity: done ? 0.55 : 1 }}>
                       <div className="flex items-center gap-4 min-w-0">
                         <button
                           type="button"
-                          onClick={() => updateLead(lead.id, { trip_completed: !lead.trip_completed })}
-                          title={lead.trip_completed ? 'Mark as not done' : 'Mark trip as done'}
+                          onClick={() => setLegDone(lead, isReturn ? 'return' : 'outbound', !done)}
+                          title={done ? 'Mark as not done' : 'Mark trip as done'}
                           className="w-6 h-6 rounded-md border flex items-center justify-center shrink-0 transition-colors"
-                          style={lead.trip_completed ? { background: 'var(--gold)', borderColor: 'var(--gold)' } : { borderColor: 'var(--border-soft)' }}
+                          style={done ? { background: 'var(--gold)', borderColor: 'var(--gold)' } : { borderColor: 'var(--border-soft)' }}
                         >
-                          {lead.trip_completed && <Check size={14} strokeWidth={3} color="var(--bg-deep)" />}
+                          {done && <Check size={14} strokeWidth={3} color="var(--bg-deep)" />}
                         </button>
                         <div className="w-16 h-16 bg-[var(--bg-deep)] rounded flex flex-col items-center justify-center border border-[var(--border-soft)] shrink-0">
                           <span className="text-xs text-[var(--text-muted)] uppercase">{formatDateUS(legDate)}</span>
                           <span className="text-sm font-bold text-white">{legTime || 'TBD'}</span>
                         </div>
                         <button type="button" onClick={() => setViewingLead(lead)} className="min-w-0 text-left">
-                          <p className="text-white font-bold truncate" style={lead.trip_completed ? { textDecoration: 'line-through' } : undefined}>{isReturn ? '↩ ' : ''}{legFrom} <span className="text-[var(--text-faint)] font-normal mx-1">→</span> {legTo}</p>
+                          <p className="text-white font-bold truncate" style={done ? { textDecoration: 'line-through' } : undefined}>{isReturn ? '↩ ' : ''}{legFrom} <span className="text-[var(--text-faint)] font-normal mx-1">→</span> {legTo}</p>
                           <p className="text-xs text-[var(--text-muted)] mt-1 flex items-center gap-2 flex-wrap">
                             <span>{lead.customer_name} • {VEHICLE_LABELS[lead.vehicle_type] || lead.vehicle_type}{lead.booking_source === 'manual' && lead.created_by ? ` • ${lead.created_by}` : ''}</span>
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider" style={{ color: DISPATCH_STATUS_COLOR[lead.status || ''], background: `${DISPATCH_STATUS_COLOR[lead.status || '']}1f` }}>{statusLabel}</span>
@@ -6383,7 +6444,7 @@ export default function AdminPage() {
 
       {/* ASSIGN TRIP MODAL — who does each leg, from Dispatch or the Sales Pipeline */}
             {(() => {
-              const lead = assigningLeadId && (leads.find(l => l.id === assigningLeadId) || dispatchLeads?.find(l => l.id === assigningLeadId))
+              const lead = assigningLeadId && (leads.find(l => l.id === assigningLeadId) || dispatchLeads?.find(l => l.id === assigningLeadId) || (olderLead?.id === assigningLeadId ? olderLead : null))
               if (!lead) return null
               const own = assignmentsByLead.get(lead.id) || []
               return (
@@ -6403,12 +6464,13 @@ export default function AdminPage() {
                     const apply = (l: Lead) => (l.id === lead.id ? { ...l, outbound_amount: value } : l)
                     setLeads(prev => prev.map(apply))
                     setDispatchLeads(prev => prev && prev.map(apply))
+                    setOlderLead(prev => prev && apply(prev))
                   }}
                   onNotify={(driver) => {
                     const legs = own.filter(a => a.driver_id === driver.id).map(a => a.leg)
                     openWhatsApp(driver.phone, buildDriverMessage(lead, driver.name.trim(), legs))
                   }}
-                  onClose={() => setAssigningLeadId(null)}
+                  onClose={() => { setAssigningLeadId(null); setProfitRefresh(n => n + 1) }}
                   notify={toast}
                 />
               )
@@ -6435,10 +6497,10 @@ export default function AdminPage() {
                             key={l.id + (isReturnLeg ? '-return' : '')}
                             onClick={() => { setViewingLead(l); setViewingDay(null); }}
                             className="text-left px-3 py-2.5 rounded-lg hover:brightness-125 transition-all"
-                            style={{ background: `${STATUS_DOT[l.status || '']}15`, borderLeft: `2px solid ${STATUS_DOT[l.status || '']}`, opacity: l.trip_completed ? 0.5 : 1 }}
+                            style={{ background: `${STATUS_DOT[l.status || '']}15`, borderLeft: `2px solid ${STATUS_DOT[l.status || '']}`, opacity: legDone(l, isReturnLeg) ? 0.5 : 1 }}
                           >
-                            <p className="text-sm font-bold text-white truncate" style={l.trip_completed ? { textDecoration: 'line-through' } : undefined}>
-                              {l.trip_completed ? '✓ ' : isReturnLeg ? '↩ ' : ''}{(isReturnLeg ? l.return_time : l.time) || 'TBD'} — {l.customer_name}
+                            <p className="text-sm font-bold text-white truncate" style={legDone(l, isReturnLeg) ? { textDecoration: 'line-through' } : undefined}>
+                              {legDone(l, isReturnLeg) ? '✓ ' : isReturnLeg ? '↩ ' : ''}{(isReturnLeg ? l.return_time : l.time) || 'TBD'} — {l.customer_name}
                             </p>
                             <p className="text-xs text-[var(--text-muted)] truncate">{isReturnLeg ? `${l.return_pickup || l.destination} → ${l.return_destination || l.pickup}` : `${l.pickup} → ${l.destination}`}</p>
                             {(l.airline || l.flight_number || (l.car_seats_requested ?? 0) > 0 || (l.luggage_count ?? 0) > 0) && (
@@ -6655,13 +6717,20 @@ export default function AdminPage() {
                     <button onClick={() => { setEditingLead(viewingLead); setViewingLead(null); }} className="px-4 py-2 rounded-lg text-sm font-bold border border-[var(--border-soft)] text-white hover:bg-[#222] transition-colors">
                       Edit
                     </button>
-                    <button
-                      onClick={() => { updateLead(viewingLead.id, { trip_completed: !viewingLead.trip_completed }); setViewingLead({ ...viewingLead, trip_completed: !viewingLead.trip_completed }) }}
-                      className="px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-2"
-                      style={viewingLead.trip_completed ? { border: '1px solid var(--border-soft)', color: 'var(--text-muted)' } : { background: 'var(--gold)', color: 'var(--bg-deep)' }}
-                    >
-                      <Check size={14} /> {viewingLead.trip_completed ? 'Undo Trip Done' : 'Mark Trip Done'}
-                    </button>
+                    {(viewingLead.trip_type === 'round-trip' ? ['outbound', 'return'] as Leg[] : ['outbound'] as Leg[]).map(leg => {
+                      const done = legDone(viewingLead, leg === 'return')
+                      const name = viewingLead.trip_type === 'round-trip' ? (leg === 'return' ? 'Return' : 'Outbound') : 'Trip'
+                      return (
+                        <button
+                          key={leg}
+                          onClick={() => setLegDone(viewingLead, leg, !done)}
+                          className="px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-2"
+                          style={done ? { border: '1px solid var(--border-soft)', color: 'var(--text-muted)' } : { background: 'var(--gold)', color: 'var(--bg-deep)' }}
+                        >
+                          <Check size={14} /> {done ? `Undo ${name} Done` : `Mark ${name} Done`}
+                        </button>
+                      )
+                    })}
                     {/* Only the processor actually picked for this reservation gets buttons —
                         no point showing a Stripe link next to a QuickBooks one when it's one or
                         the other. Missing payment_source (older rows, pre-dates this field) falls

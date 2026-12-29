@@ -765,7 +765,6 @@ export async function PUT(req: NextRequest) {
       luggageCount, luggage_count,
       waitTimeMinutes, wait_time_minutes,
       waitTimeFee, wait_time_fee,
-      trip_completed,
       created_by, booking_source
     } = body
 
@@ -780,6 +779,16 @@ export async function PUT(req: NextRequest) {
     if (status !== undefined) {
       const { data: existing } = await supabaseAdmin.from('leads').select('status').eq('id', id).maybeSingle()
       previousStatus = existing?.status ?? null
+    }
+
+    // The return's closed numbers would be orphaned if the reservation stopped
+    // being a round trip. (Finished trips go through /api/admin/trip-completion.)
+    if (tripType !== undefined && tripType !== 'round-trip') {
+      const { data: closedReturn } = await supabaseAdmin
+        .from('trip_settlements').select('id').eq('lead_id', id).eq('leg', 'return').maybeSingle()
+      if (closedReturn) {
+        return NextResponse.json({ error: 'The return trip is already done. Undo "Trip done" on it before making this a one-way.' }, { status: 409 })
+      }
     }
 
     const updates: Record<string, string | number | boolean | null> = {}
@@ -809,7 +818,6 @@ export async function PUT(req: NextRequest) {
     if (luggageCount !== undefined || luggage_count !== undefined) updates.luggage_count = luggageCount || luggage_count
     if (waitTimeMinutes !== undefined || wait_time_minutes !== undefined) updates.wait_time_minutes = waitTimeMinutes || wait_time_minutes
     if (waitTimeFee !== undefined || wait_time_fee !== undefined) updates.wait_time_fee = waitTimeFee || wait_time_fee
-    if (trip_completed !== undefined) updates.trip_completed = trip_completed
     // Lets the CRM retroactively fix the origin/agent on a lead that predates
     // those fields (e.g. July, before booking_source existed) or correct a
     // wrong pick — see the Edit modal's "Booking Origin" section. Setting the
@@ -887,6 +895,14 @@ export async function GET(req: NextRequest) {
     // With ?trip_from=&trip_to= (YYYY-MM-DD), return every lead with a leg
     // (outbound or return) inside that trip-date window — Dispatch needs every
     // upcoming trip, no matter how long ago it was booked.
+    // With ?id=, just that reservation (still as a list).
+    const oneId = req.nextUrl.searchParams.get('id')
+    if (oneId) {
+      const { data, error } = await supabaseAdmin.from('leads').select('*').eq('id', oneId)
+      if (error) throw error
+      return NextResponse.json(data)
+    }
+
     const from = req.nextUrl.searchParams.get('from')
     const to = req.nextUrl.searchParams.get('to')
     const tripFrom = req.nextUrl.searchParams.get('trip_from')
@@ -937,6 +953,10 @@ export async function DELETE(req: NextRequest) {
       .delete()
       .eq('id', id)
 
+    // A closed trip (and maybe a driver's payment) hangs from this reservation.
+    if (error?.code === '23503' && `${error.message} ${error.details}`.includes('trip_settlements')) {
+      return NextResponse.json({ error: 'This reservation has a finished trip in Trip Profit. Undo "Trip done" first.' }, { status: 409 })
+    }
     if (error) throw error
 
     if (lead?.google_event_id) await deleteCalendarEvent(lead.google_event_id)

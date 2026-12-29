@@ -1,6 +1,8 @@
 // Driver modalities and how a trip's fare is shared. Shared by the CRM and
 // the admin API. Percentages live in the commission_rates table — never here.
 
+import { FL_TAX_RATE_PERCENT } from '@/lib/tax'
+
 export type Modality = 'company_vehicle' | 'own_vehicle'
 export type Leg = 'outbound' | 'return'
 export type Provider = 'driver' | 'uber'
@@ -46,6 +48,41 @@ export interface TripAssignment {
   driver_id: string | null
   vehicle_id: string | null
   modality: Modality | null
+  external_cost: number | null
+}
+
+// A finished leg, with its numbers frozen (see trip_settlements).
+export interface Settlement {
+  id: string
+  lead_id: string
+  leg: Leg
+  trip_date: string
+  customer_name: string
+  route: string
+  provider: Provider
+  driver_id: string | null
+  driver_name: string | null
+  vehicle_name: string | null
+  modality: Modality | null
+  price: number
+  tax_included: boolean
+  net_amount: number
+  company_pct: number | null
+  provider_amount: number
+  company_amount: number
+  settled_at: string
+  paid_at: string | null
+}
+
+// Why a finished leg has no numbers yet.
+export type UnsettledReason = 'no_assignment' | 'no_cost' | 'no_type' | 'no_price' | 'no_date'
+
+export const UNSETTLED_LABELS: Record<UnsettledReason, string> = {
+  no_assignment: 'Choose who did this trip',
+  no_cost: 'Enter what Uber charged',
+  no_type: 'Set the driver’s type in the Drivers tab',
+  no_price: 'The reservation has no price',
+  no_date: 'The reservation has no trip date',
 }
 
 const cents = (n: number) => Math.round(n * 100)
@@ -76,3 +113,43 @@ export function splitFare(amount: number, companyPct: number) {
   const company = Math.round((a * companyPct) / 100)
   return { company: company / 100, driver: (a - company) / 100 }
 }
+
+export interface FareLead {
+  amount_usd?: number | null
+  trip_type?: string | null
+  outbound_amount?: number | null
+  payment_source?: string | null
+  status?: string | null
+}
+
+// Stripe and QuickBooks reservations store the fare before tax (the tax is
+// added at checkout). Cash, external platforms and hotel packages are typed in
+// as the full amount collected, so the 7% is already inside the price.
+export function priceIncludesTax(lead: FareLead): boolean {
+  return lead.payment_source === 'cash' || lead.payment_source === 'external' || lead.status === 'hotel_b2b'
+}
+
+// Price of each leg and what is left to share once the tax is out. The return
+// is the remainder, so both legs always add up to the reservation.
+export function legFares(lead: FareLead) {
+  const total = Number(lead.amount_usd || 0)
+  const roundTrip = lead.trip_type === 'round-trip'
+  const amounts = legAmounts(total, roundTrip, lead.outbound_amount)
+  const taxIncluded = priceIncludesTax(lead)
+  const net = (n: number) => (taxIncluded ? Math.round(cents(n) / (1 + FL_TAX_RATE_PERCENT / 100)) : cents(n))
+  const out = net(amounts.outbound)
+  return {
+    taxIncluded,
+    stale: amounts.stale,
+    outbound: { price: amounts.outbound, net: out / 100 },
+    return: { price: amounts.return, net: roundTrip ? (net(total) - out) / 100 : 0 },
+  }
+}
+
+// What the company keeps on an Uber trip. Negative = it cost more than the fare.
+export function uberProfit(net: number, cost: number) {
+  return (cents(net) - cents(cost)) / 100
+}
+
+export const money = (n: number) =>
+  `${n < 0 ? '−' : ''}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`

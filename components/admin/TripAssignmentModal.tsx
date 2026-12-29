@@ -5,8 +5,8 @@ import { X } from 'lucide-react'
 import Button from '@/components/ui/Button'
 import { formatDateUS } from '@/lib/dateUtils'
 import {
-  legAmounts, resolveModality, splitFare, MODALITY_LABELS,
-  type CommissionRate, type Driver, type Leg, type TripAssignment, type Vehicle,
+  legAmounts, legFares, money, resolveModality, splitFare, uberProfit, MODALITY_LABELS,
+  type CommissionRate, type Driver, type Leg, type Settlement, type TripAssignment, type Vehicle,
 } from '@/lib/driverSplit'
 
 // Assign who does each leg of a reservation: a driver (with a car) or Uber.
@@ -29,6 +29,8 @@ export interface AssignableLead {
   trip_type?: string
   amount_usd?: number
   service_type?: string | null
+  payment_source?: string | null
+  status?: string | null
   outbound_amount?: number | null
 }
 
@@ -53,15 +55,22 @@ export default function TripAssignmentModal({ password, lead, drivers, vehicles,
   const isTransport = !lead.service_type || lead.service_type === 'transport'
   const total = Number(lead.amount_usd || 0)
   const amounts = legAmounts(total, roundTrip, lead.outbound_amount)
+  const fares = legFares(lead)
   const [price, setPrice] = useState(amounts.outbound.toFixed(2))
   const [saving, setSaving] = useState(false)
   const [history, setHistory] = useState<HistoryRow[]>([])
+  const [closed, setClosed] = useState<Settlement[]>([])
 
   const headers = { 'Content-Type': 'application/json', authorization: `Bearer ${password}` }
 
   const loadHistory = useCallback(async () => {
-    const res = await fetch(`/api/admin/trip-assignments?lead_id=${lead.id}`, { headers: { authorization: `Bearer ${password}` }, cache: 'no-store' })
+    const options: RequestInit = { headers: { authorization: `Bearer ${password}` }, cache: 'no-store' }
+    const [res, closedRes] = await Promise.all([
+      fetch(`/api/admin/trip-assignments?lead_id=${lead.id}`, options),
+      fetch(`/api/admin/settlements?lead_id=${lead.id}`, options),
+    ])
     if (res.ok) setHistory(await res.json())
+    if (closedRes.ok) setClosed(await closedRes.json())
   }, [lead.id, password])
   useEffect(() => { loadHistory() }, [loadHistory])
 
@@ -122,16 +131,17 @@ export default function TripAssignmentModal({ password, lead, drivers, vehicles,
         <div className="flex flex-col gap-5 p-5 overflow-y-auto">
           {roundTrip && isTransport && (
             <div className="rounded-xl p-4 flex flex-col gap-3" style={{ background: 'var(--surface)' }}>
-              <p className="text-sm text-[#ddd]">Reservation total <b className="text-white">${total.toFixed(2)}</b> before tax, {manualPrice && !amounts.stale ? 'split by hand' : 'split in half'}.</p>
+              <p className="text-sm text-[#ddd]">Reservation total <b className="text-white">${total.toFixed(2)}</b> {fares.taxIncluded ? 'with tax included' : 'before tax'}, {manualPrice && !amounts.stale ? 'split by hand' : 'split in half'}.</p>
               {amounts.stale && <p className="text-xs" style={{ color: '#facc15' }}>The outbound price set by hand is higher than the new total, so the trip is split in half again.</p>}
               <div className="flex items-end gap-3 flex-wrap">
                 <label className="text-xs text-[var(--text-muted)] flex flex-col gap-1">Outbound price
                   <input type="number" min={0} max={total} step="0.01" className={`${INPUT} !w-28`} value={price} onChange={e => setPrice(e.target.value)} />
                 </label>
                 <span className="text-xs text-[var(--text-muted)] pb-3">Return price <b className="text-sm text-white">{priceValid ? `$${(Math.round((total - priceNumber) * 100) / 100).toFixed(2)}` : '—'}</b></span>
-                <Button size="sm" variant="primary" disabled={saving || !priceChanged} onClick={() => savePrice(priceNumber)}>Save prices</Button>
-                {manualPrice && <Button size="sm" variant="ghost" disabled={saving} onClick={() => savePrice(null)}>Back to half and half</Button>}
+                <Button size="sm" variant="primary" disabled={saving || !priceChanged || closed.length > 0} onClick={() => savePrice(priceNumber)}>Save prices</Button>
+                {manualPrice && <Button size="sm" variant="ghost" disabled={saving || closed.length > 0} onClick={() => savePrice(null)}>Back to half and half</Button>}
               </div>
+              {closed.length > 0 && <p className="text-xs text-[var(--text-muted)]">A trip is already done, so these prices are locked. Undo “Trip done” to change them.</p>}
               {!priceValid && <p className="text-xs" style={{ color: '#f87171' }}>Enter a price from $0 to ${total.toFixed(2)}.</p>}
             </div>
           )}
@@ -141,13 +151,14 @@ export default function TripAssignmentModal({ password, lead, drivers, vehicles,
             return (
               <LegEditor
                 // Remount when the saved assignment changes so the form resets to it.
-                key={`${leg}-${current?.provider}-${current?.driver_id}-${current?.vehicle_id}`}
+                key={`${leg}-${current?.provider}-${current?.driver_id}-${current?.vehicle_id}-${current?.external_cost}`}
                 title={roundTrip ? LEG_LABELS[leg] : 'Trip'}
                 route={leg === 'return'
                   ? `${lead.return_pickup || lead.destination} → ${lead.return_destination || lead.pickup}`
                   : `${lead.pickup} → ${lead.destination}`}
                 when={leg === 'return' ? `${formatDateUS(lead.return_date || '')} · ${lead.return_time || 'TBD'}` : `${formatDateUS(lead.date || '')} · ${lead.time || 'TBD'}`}
-                amount={isTransport ? amounts[leg] : null}
+                fare={isTransport ? { ...fares[leg], taxIncluded: fares.taxIncluded } : null}
+                closed={closed.find(c => c.leg === leg) || null}
                 current={current}
                 drivers={drivers}
                 vehicles={vehicles}
@@ -177,11 +188,12 @@ export default function TripAssignmentModal({ password, lead, drivers, vehicles,
   )
 }
 
-function LegEditor({ title, route, when, amount, current, drivers, vehicles, rates, saving, onSave, onNotify }: {
+function LegEditor({ title, route, when, fare, closed, current, drivers, vehicles, rates, saving, onSave, onNotify }: {
   title: string
   route: string
   when: string
-  amount: number | null
+  fare: { price: number; net: number; taxIncluded: boolean } | null
+  closed: Settlement | null
   current: TripAssignment | null
   drivers: Driver[]
   vehicles: Vehicle[]
@@ -193,6 +205,8 @@ function LegEditor({ title, route, when, amount, current, drivers, vehicles, rat
   const saved = !current ? '' : current.provider === 'uber' ? 'uber' : current.driver_id || ''
   const [who, setWho] = useState(saved)
   const [vehicleId, setVehicleId] = useState(current?.vehicle_id || '')
+  const savedCost = current?.external_cost === null || current?.external_cost === undefined ? '' : Number(current.external_cost).toFixed(2)
+  const [cost, setCost] = useState(savedCost)
   const [reason, setReason] = useState('')
 
   const driver = drivers.find(d => d.id === who)
@@ -200,8 +214,12 @@ function LegEditor({ title, route, when, amount, current, drivers, vehicles, rat
     v.id === current?.vehicle_id || (v.active && (v.owner === 'company' || v.id === driver?.vehicle_id)))
   const modality = driver ? resolveModality(vehicles.find(v => v.id === vehicleId), driver.modality) : null
   const pct = rates.find(r => r.modality === modality)?.company_pct
-  const share = amount !== null && pct !== undefined ? splitFare(amount, pct) : null
-  const changed = who !== saved || (!!driver && vehicleId !== (current?.vehicle_id || ''))
+  const share = fare && pct !== undefined ? splitFare(fare.net, pct) : null
+  const costEntered = cost.trim() !== ''
+  const costValid = !costEntered || Number(cost) >= 0
+  const costChanged = costEntered !== (savedCost !== '') || Number(cost) !== Number(savedCost)
+  const profit = who === 'uber' && fare && costEntered && costValid ? uberProfit(fare.net, Number(cost)) : null
+  const changed = who !== saved || (!!driver && vehicleId !== (current?.vehicle_id || '')) || (who === 'uber' && costChanged)
 
   return (
     <section className="rounded-xl p-4 flex flex-col gap-3" style={{ border: '1px solid var(--border-soft)' }}>
@@ -211,7 +229,12 @@ function LegEditor({ title, route, when, amount, current, drivers, vehicles, rat
           <p className="text-xs text-[var(--text-muted)] mt-1">{when}</p>
           <p className="text-xs text-[var(--text-muted)]">{route}</p>
         </div>
-        {amount !== null && <span className="text-lg font-bold text-white shrink-0">${amount.toFixed(2)}</span>}
+        {fare && (
+          <div className="text-right shrink-0">
+            <span className="text-lg font-bold text-white">{money(fare.price)}</span>
+            <p className="text-xs text-[var(--text-muted)]">{fare.taxIncluded ? `${money(fare.net)} without tax` : 'before tax'}</p>
+          </div>
+        )}
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label className="text-xs text-[var(--text-muted)] flex flex-col gap-1">Who does this trip
@@ -233,16 +256,31 @@ function LegEditor({ title, route, when, amount, current, drivers, vehicles, rat
             </select>
           </label>
         )}
+        {who === 'uber' && (
+          <label className="text-xs text-[var(--text-muted)] flex flex-col gap-1">What Uber charged ($)
+            <input type="number" min={0} step="0.01" className={INPUT} value={cost} onChange={e => setCost(e.target.value)} placeholder="You can add it later" />
+          </label>
+        )}
       </div>
 
       {driver && !modality && <p className="text-xs" style={{ color: '#facc15' }}>This driver has no type yet. Set it in the Drivers tab, or pick a vehicle.</p>}
-      {share && modality && (
+      {share && modality && !(closed && !changed) && (
         <p className="text-sm text-[#ddd]">
-          {MODALITY_LABELS[modality]}: driver <b className="text-white">${share.driver.toFixed(2)}</b>, company <b style={{ color: '#4ade80' }}>${share.company.toFixed(2)}</b>
+          {MODALITY_LABELS[modality]}: driver <b className="text-white">{money(share.driver)}</b> ({Math.round((100 - pct!) * 100) / 100}%), company <b style={{ color: '#4ade80' }}>{money(share.company)}</b> ({pct}%)
           <span className="text-xs text-[var(--text-muted)]"> (estimate with today’s percentages)</span>
         </p>
       )}
-      {who === 'uber' && <p className="text-xs text-[var(--text-muted)]">The company keeps the trip price minus what Uber charges.</p>}
+      {who === 'uber' && fare && !(closed && !changed) && (profit === null
+        ? <p className="text-xs text-[var(--text-muted)]">{costValid ? `The company keeps ${money(fare.net)} minus what Uber charges.` : 'Enter an amount from $0.'}</p>
+        : <p className="text-sm text-[#ddd]">
+            {money(fare.net)} − {money(Number(cost))} Uber = <b style={{ color: profit < 0 ? '#f87171' : '#4ade80' }}>{profit < 0 ? `the company loses ${money(-profit)}` : `the company earns ${money(profit)}`}</b>
+          </p>)}
+      {closed && !changed && (
+        <p className="text-sm text-[#ddd]">
+          Trip done: {closed.provider === 'uber' ? 'Uber' : 'driver'} <b className="text-white">{money(closed.provider_amount)}</b>, company <b style={{ color: closed.company_amount < 0 ? '#f87171' : '#4ade80' }}>{money(closed.company_amount)}</b>
+          {closed.provider === 'driver' && <span className="text-xs text-[var(--text-muted)]"> · {closed.paid_at ? 'driver paid' : 'driver not paid yet'}</span>}
+        </p>
+      )}
 
       {changed && current && (
         <label className="text-xs text-[var(--text-muted)] flex flex-col gap-1">Reason for the change (optional)
@@ -253,8 +291,8 @@ function LegEditor({ title, route, when, amount, current, drivers, vehicles, rat
         {!changed && driver?.phone && <Button size="sm" variant="success" onClick={() => onNotify(driver)}>Notify on WhatsApp</Button>}
         <Button
           size="sm" variant="primary"
-          disabled={saving || !changed || (!!driver && !modality)}
-          onClick={() => onSave(who === '' ? { provider: null, reason } : who === 'uber' ? { provider: 'uber', reason } : { provider: 'driver', driver_id: who, vehicle_id: vehicleId || null, reason })}
+          disabled={saving || !changed || (!!driver && !modality) || (who === 'uber' && !costValid)}
+          onClick={() => onSave(who === '' ? { provider: null, reason } : who === 'uber' ? { provider: 'uber', external_cost: costEntered ? Number(cost) : null, reason } : { provider: 'driver', driver_id: who, vehicle_id: vehicleId || null, reason })}
         >
           {current ? 'Save change' : 'Assign'}
         </Button>
