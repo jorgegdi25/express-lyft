@@ -31,13 +31,15 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   )
 }
 
-export default function DriversPanel({ password, drivers, vehicles, rates, onDriverSaved, onVehicleSaved, onRatesSaved, notify, confirm }: {
+export default function DriversPanel({ password, drivers, vehicles, rates, onDriverSaved, onVehicleSaved, onDriverDeleted, onVehicleDeleted, onRatesSaved, notify, confirm }: {
   password: string
   drivers: Driver[]
   vehicles: Vehicle[]
   rates: CommissionRate[]
   onDriverSaved: (d: Driver) => void
   onVehicleSaved: (v: Vehicle) => void
+  onDriverDeleted: (id: string) => void
+  onVehicleDeleted: (id: string) => void
   onRatesSaved: (r: CommissionRate[]) => void
   notify: (message: string, type?: 'success' | 'error' | 'info') => void
   confirm: (message: string, options?: { danger?: boolean }) => Promise<boolean>
@@ -122,6 +124,57 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
     if (data) onVehicleSaved(data.vehicle)
   }
 
+  // Deletes a record no trip has used. One with trips can only be deactivated.
+  const remove = async (kind: 'drivers' | 'vehicles', id: string, name: string, isActive: boolean, note: string) => {
+    if (!(await confirm(`Delete ${name}? This cannot be undone.${note}`, { danger: true }))) return
+    setSaving(true)
+    let status = 0
+    let data: any = {}
+    try {
+      const res = await fetch(`/api/admin/${kind}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', authorization: `Bearer ${password}` },
+        body: JSON.stringify({ id }),
+      })
+      status = res.status
+      data = await res.json().catch(() => ({}))
+    } catch { /* reported below */ }
+    setSaving(false)
+
+    if (status === 200) {
+      if (kind === 'drivers') {
+        onDriverDeleted(id)
+        if (data.vehicle_deleted) onVehicleDeleted(data.vehicle_deleted)
+        if (driver?.id === id) setDriver(null)
+      } else {
+        onVehicleDeleted(id)
+        if (vehicle?.id === id) setVehicle(null)
+        if (driver?.vehicle_id === id) setDriver({ ...driver, vehicle_id: '' })
+      }
+      notify(`${name} deleted`, 'success')
+    } else if (!data.in_use) {
+      notify(data.error || 'Could not delete', 'error')
+    } else if (!isActive) {
+      notify(`${name} already has trips, so it stays on record as inactive.`, 'info')
+    } else if (await confirm(`${name} already has trips, so it can’t be deleted. Deactivate it instead? It can’t be used for new trips, but past trips stay on record.`)) {
+      const saved = kind === 'drivers'
+        ? await send('/api/admin/drivers', 'PUT', { id, active: false })
+        : await send('/api/admin/vehicles', 'PUT', { ...vehicles.find(v => v.id === id), active: false })
+      if (!saved) return
+      if (kind === 'drivers') onDriverSaved(saved.driver)
+      else onVehicleSaved(saved.vehicle)
+      notify(`${name} deactivated`, 'success')
+    }
+  }
+  const deleteDriver = (d: Driver) => {
+    const own = vehicles.find(v => v.id === d.vehicle_id && v.owner === 'driver')
+    return remove('drivers', d.id, d.name.trim(), d.active !== false, own ? ` Their own car, ${own.name}, is deleted too.` : '')
+  }
+  const deleteCar = (v: Vehicle) => {
+    const by = drivers.filter(d => d.vehicle_id === v.id).map(d => d.name.trim()).join(', ')
+    return remove('vehicles', v.id, v.name, v.active, by ? ` ${by} will be left without a car.` : '')
+  }
+
   const pctOf = (m: Modality) => rates.find(r => r.modality === m)?.company_pct
   const draftValid = !!rateDraft && MODALITIES.every(m => {
     const n = Number(rateDraft[m])
@@ -166,9 +219,10 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
             <p className="text-xs text-[var(--text-muted)] uppercase">{v ? v.license_plate : d.license_plate}</p>
           </div>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 flex-wrap">
           <Button size="sm" onClick={() => openDriver({ id: d.id, name: d.name, phone: d.phone || '', modality: d.modality || '', vehicle_id: d.vehicle_id || '', status: d.status })}>Edit</Button>
           <Button size="sm" variant={isActive ? 'danger' : 'success'} disabled={saving} onClick={() => setDriverActive(d, !isActive)}>{isActive ? 'Deactivate' : 'Reactivate'}</Button>
+          <Button size="sm" variant="ghost" disabled={saving} aria-label={`Delete ${d.name.trim()}`} onClick={() => deleteDriver(d)}>Delete</Button>
         </div>
       </div>
     )
@@ -313,6 +367,7 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
                     <td className="py-3 text-right whitespace-nowrap">
                       <Button size="sm" variant="ghost" onClick={() => setVehicle({ id: v.id, name: v.name, vehicle_type: v.vehicle_type, license_plate: v.license_plate || '' })}>Edit</Button>
                       <Button size="sm" variant="ghost" disabled={saving} onClick={() => setVehicleActive(v, !v.active)}>{v.active ? 'Deactivate' : 'Reactivate'}</Button>
+                      <Button size="sm" variant="ghost" disabled={saving} aria-label={`Delete ${v.name}`} onClick={() => deleteCar(v)}>Delete</Button>
                     </td>
                   </tr>
                 ))}

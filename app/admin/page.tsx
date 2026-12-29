@@ -5982,6 +5982,11 @@ export default function AdminPage() {
             rates={commissionRates}
             onDriverSaved={(d) => setDrivers(prev => [...prev.filter(x => x.id !== d.id), d].sort((a, b) => a.name.localeCompare(b.name)))}
             onVehicleSaved={(v) => setVehicles(prev => [...prev.filter(x => x.id !== v.id), v].sort((a, b) => a.name.localeCompare(b.name)))}
+            onDriverDeleted={(id) => setDrivers(prev => prev.filter(d => d.id !== id))}
+            onVehicleDeleted={(id) => {
+              setVehicles(prev => prev.filter(v => v.id !== id))
+              setDrivers(prev => prev.map(d => (d.vehicle_id === id ? { ...d, vehicle_id: null } : d)))
+            }}
             onRatesSaved={setCommissionRates}
             notify={toast}
             confirm={confirmDialog}

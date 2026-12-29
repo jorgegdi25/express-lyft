@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
-import { requireAdmin } from '@/lib/adminAuth'
+import { countRows, requireAdmin } from '@/lib/adminAuth'
 import { VEHICLE_LABELS } from '@/lib/vehicles'
 
 export const dynamic = 'force-dynamic'
@@ -49,4 +49,19 @@ export async function PUT(req: NextRequest) {
   const { data, error } = await supabaseAdmin.from('vehicles').update(row!).eq('id', body.id).select().single()
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   return NextResponse.json({ success: true, vehicle: data })
+}
+
+// Only a car no trip has used can be deleted; the others are deactivated, so
+// past trips keep saying which car did them.
+export async function DELETE(req: NextRequest) {
+  const denied = requireAdmin(req)
+  if (denied) return denied
+  const { id } = await req.json().catch(() => ({}))
+  if (!id) return NextResponse.json({ error: 'Missing ID' }, { status: 400 })
+  const used = await countRows('trip_assignments', 'vehicle_id', id)
+  if (used.error) return NextResponse.json({ error: used.error }, { status: 500 })
+  if (used.count) return NextResponse.json({ error: 'This car already has trips', in_use: true }, { status: 409 })
+  const { error } = await supabaseAdmin.from('vehicles').delete().eq('id', id)
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  return NextResponse.json({ success: true })
 }
