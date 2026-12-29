@@ -83,7 +83,7 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: 'This reservation has no return trip' }, { status: 400 })
   }
   if (paidRes.data) {
-    return NextResponse.json({ error: 'The driver was already paid for this trip. Mark it as unpaid in Trip Profit first.' }, { status: 409 })
+    return NextResponse.json({ error: 'The driver was already paid for this trip. Mark it as unpaid in Trips first.' }, { status: 409 })
   }
   const prev = prevRes.data
 

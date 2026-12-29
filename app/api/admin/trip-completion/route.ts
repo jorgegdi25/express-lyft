@@ -28,7 +28,7 @@ export async function PUT(req: NextRequest) {
   const roundTrip = lead.trip_type === 'round-trip'
   if (leg === 'return' && !roundTrip) return NextResponse.json({ error: 'This reservation has no return trip' }, { status: 400 })
   if (!done && paidRes.data) {
-    return NextResponse.json({ error: 'The driver was already paid for this trip. Mark it as unpaid in Trip Profit first.' }, { status: 409 })
+    return NextResponse.json({ error: 'The driver was already paid for this trip. Mark it as unpaid in Trips first.' }, { status: 409 })
   }
 
   const flags = { outbound_done: !!lead.outbound_done, return_done: !!lead.return_done, [`${leg}_done`]: done }

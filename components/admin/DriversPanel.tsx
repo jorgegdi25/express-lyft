@@ -18,6 +18,9 @@ type DriverDraft = { id?: string; name: string; phone: string; modality: Modalit
 type VehicleDraft = { id?: string; name: string; vehicle_type: string; license_plate: string; owner: 'company' | 'driver' }
 
 const EMPTY_DRIVER: DriverDraft = { name: '', phone: '', modality: '', vehicle_id: '', status: 'available' }
+// Picked in the car list to add one along with the driver.
+const NEW_CAR = 'new'
+const ownerFor = (m: Modality | '') => (m === 'company_vehicle' ? 'company' as const : 'driver' as const)
 const EMPTY_VEHICLE: VehicleDraft = { name: '', vehicle_type: 'sedan_suv', license_plate: '', owner: 'company' }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -41,9 +44,12 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
   confirm: (message: string, options?: { danger?: boolean }) => Promise<boolean>
 }) {
   const [driver, setDriver] = useState<DriverDraft | null>(null)
+  const [newCar, setNewCar] = useState<VehicleDraft>({ ...EMPTY_VEHICLE })
   const [vehicle, setVehicle] = useState<VehicleDraft | null>(null)
   const [rateDraft, setRateDraft] = useState<Record<string, string> | null>(null)
   const [saving, setSaving] = useState(false)
+
+  const addingCar = driver?.vehicle_id === NEW_CAR
 
   async function send(url: string, method: string, body: unknown) {
     setSaving(true)
@@ -66,9 +72,18 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
 
   const saveDriver = async () => {
     if (!driver) return
-    const linked = vehicles.find(v => v.id === driver.vehicle_id)
+    let linked = vehicles.find(v => v.id === driver.vehicle_id)
+    if (addingCar) {
+      const created = await send('/api/admin/vehicles', 'POST', { ...newCar, owner: ownerFor(driver.modality), active: true })
+      if (!created) return
+      linked = created.vehicle as Vehicle
+      onVehicleSaved(linked)
+      // If the driver fails to save, trying again must not add the car twice.
+      setDriver({ ...driver, vehicle_id: linked.id })
+    }
     const data = await send('/api/admin/drivers', driver.id ? 'PUT' : 'POST', {
       ...driver,
+      vehicle_id: linked?.id ?? '',
       // Keep the driver's own vehicle text in step with the linked vehicle.
       ...(linked ? { vehicle_type: linked.vehicle_type, license_plate: linked.license_plate || '' } : {}),
     })
@@ -144,7 +159,7 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
           </div>
         </div>
         <div className="flex gap-2">
-          <Button size="sm" onClick={() => setDriver({ id: d.id, name: d.name, phone: d.phone || '', modality: d.modality || '', vehicle_id: d.vehicle_id || '', status: d.status })}>Edit</Button>
+          <Button size="sm" onClick={() => openDriver({ id: d.id, name: d.name, phone: d.phone || '', modality: d.modality || '', vehicle_id: d.vehicle_id || '', status: d.status })}>Edit</Button>
           <Button size="sm" variant={isActive ? 'danger' : 'success'} disabled={saving} onClick={() => setDriverActive(d, !isActive)}>{isActive ? 'Deactivate' : 'Reactivate'}</Button>
         </div>
       </div>
@@ -153,23 +168,30 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
 
   // A driver's usual car has to match their type; other company cars can
   // still be picked trip by trip in Dispatch.
-  const vehicleChoices = driver?.modality
-    ? vehicles.filter(v => (v.active || v.id === driver.vehicle_id) && v.owner === (driver.modality === 'company_vehicle' ? 'company' : 'driver'))
-    : []
+  const choicesFor = (modality: Modality, d: DriverDraft) => vehicles.filter(v =>
+    (v.active || v.id === d.vehicle_id) && v.owner === ownerFor(modality)
+    // Someone else's own car is not a choice.
+    && (modality === 'company_vehicle' || !drivers.some(x => x.vehicle_id === v.id && x.id !== d.id)))
+  const vehicleChoices = driver?.modality ? choicesFor(driver.modality, driver) : []
+  const driverKeeps = (m: Modality) => {
+    const pct = pctOf(m)
+    return pct === undefined ? '' : ` (driver keeps ${Math.round((100 - pct) * 100) / 100}%)`
+  }
+  const openDriver = (d: DriverDraft) => { setNewCar({ ...EMPTY_VEHICLE }); setDriver(d) }
 
   return (
     <div className="flex flex-col gap-8">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-2xl font-bold mb-1" style={{ fontFamily: 'Georgia, serif' }}>Drivers</h1>
-          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Drivers, vehicles and how each fare is shared. Assign trips from Dispatch.</p>
+          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Drivers, vehicles and how each fare is shared. Assign trips from Trips or Dispatch.</p>
         </div>
-        <Button variant="primary" onClick={() => setDriver({ ...EMPTY_DRIVER })}>+ New Driver</Button>
+        <Button variant="primary" onClick={() => openDriver({ ...EMPTY_DRIVER })}>+ New Driver</Button>
       </div>
 
       {unclassified > 0 && (
         <p className="rounded-xl px-4 py-3 text-sm" style={{ color: '#facc15', background: 'rgba(250,204,21,0.08)', border: '1px solid rgba(250,204,21,0.25)' }}>
-          {unclassified} driver{unclassified === 1 ? ' has' : 's have'} no type yet. Edit them and choose company vehicle or own vehicle.
+          {unclassified} driver{unclassified === 1 ? ' has' : 's have'} no type yet. Edit them and choose whose car they drive.
         </p>
       )}
 
@@ -182,26 +204,45 @@ export default function DriversPanel({ password, drivers, vehicles, rates, onDri
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <Field label="Driver name"><input className={INPUT} value={driver.name} onChange={e => setDriver({ ...driver, name: e.target.value })} /></Field>
             <Field label="Phone number"><input className={INPUT} value={driver.phone} onChange={e => setDriver({ ...driver, phone: e.target.value })} /></Field>
-            <Field label="Driver type">
-              <select className={INPUT} value={driver.modality} onChange={e => setDriver({ ...driver, modality: e.target.value as Modality, vehicle_id: '' })}>
+            <Field label="Whose car do they drive?">
+              <select className={INPUT} value={driver.modality} onChange={e => {
+                const modality = e.target.value as Modality
+                const free = choicesFor(modality, { ...driver, vehicle_id: '' })
+                setDriver({ ...driver, modality, vehicle_id: free.length ? '' : NEW_CAR })
+              }}>
                 <option value="" disabled>Choose…</option>
-                {MODALITIES.map(m => <option key={m} value={m}>{MODALITY_LABELS[m]}</option>)}
+                <option value="own_vehicle">Their own car{driverKeeps('own_vehicle')}</option>
+                <option value="company_vehicle">A company car{driverKeeps('company_vehicle')}</option>
               </select>
             </Field>
-            <Field label="Usual vehicle">
-              <select className={INPUT} value={driver.vehicle_id} disabled={!driver.modality} onChange={e => setDriver({ ...driver, vehicle_id: e.target.value })}>
-                <option value="">{driver.modality ? 'None' : 'Choose the driver type first'}</option>
-                {vehicleChoices.map(v => <option key={v.id} value={v.id}>{v.name}{v.license_plate ? ` · ${v.license_plate}` : ''}</option>)}
-              </select>
-            </Field>
-            <Field label="Status">
+            {driver.modality && (
+              <Field label="Which car?">
+                <select className={INPUT} value={driver.vehicle_id} onChange={e => setDriver({ ...driver, vehicle_id: e.target.value })}>
+                  <option value="">Not decided yet</option>
+                  {vehicleChoices.map(v => <option key={v.id} value={v.id}>{v.name}{v.license_plate ? ` · ${v.license_plate}` : ''}</option>)}
+                  <option value={NEW_CAR}>+ Add a new car</option>
+                </select>
+              </Field>
+            )}
+            {addingCar && (
+              <>
+                <Field label="Car name"><input className={INPUT} value={newCar.name} placeholder="e.g. White Logan" onChange={e => setNewCar({ ...newCar, name: e.target.value })} /></Field>
+                <Field label="Car category">
+                  <select className={INPUT} value={newCar.vehicle_type} onChange={e => setNewCar({ ...newCar, vehicle_type: e.target.value })}>
+                    {Object.entries(VEHICLE_LABELS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                  </select>
+                </Field>
+                <Field label="License plate (optional)"><input className={INPUT} value={newCar.license_plate} onChange={e => setNewCar({ ...newCar, license_plate: e.target.value })} /></Field>
+              </>
+            )}
+            {driver.id && <Field label="Status">
               <select className={INPUT} value={driver.status} onChange={e => setDriver({ ...driver, status: e.target.value })}>
                 {Object.entries(STATUS_LABELS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
               </select>
-            </Field>
+            </Field>}
           </div>
           <div className="flex justify-end">
-            <Button variant="primary" onClick={saveDriver} disabled={saving || !driver.name.trim() || !driver.phone.trim() || !driver.modality}>{saving ? 'Saving…' : 'Save Driver'}</Button>
+            <Button variant="primary" onClick={saveDriver} disabled={saving || !driver.name.trim() || !driver.phone.trim() || !driver.modality || (addingCar && !newCar.name.trim())}>{saving ? 'Saving…' : 'Save Driver'}</Button>
           </div>
         </section>
       )}

@@ -955,7 +955,7 @@ export async function DELETE(req: NextRequest) {
 
     // A closed trip (and maybe a driver's payment) hangs from this reservation.
     if (error?.code === '23503' && `${error.message} ${error.details}`.includes('trip_settlements')) {
-      return NextResponse.json({ error: 'This reservation has a finished trip in Trip Profit. Undo "Trip done" first.' }, { status: 409 })
+      return NextResponse.json({ error: 'This reservation has a finished trip in Trips. Untick "Finished" there first.' }, { status: 409 })
     }
     if (error) throw error
 

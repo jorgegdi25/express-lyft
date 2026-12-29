@@ -74,6 +74,31 @@ export interface Settlement {
   paid_at: string | null
 }
 
+// One line of the Trips sheet: a leg, who did it and its numbers if finished.
+export interface SheetRow {
+  lead_id: string
+  leg: Leg
+  date: string
+  time: string | null
+  customer_name: string
+  route: string
+  lead_status: string | null
+  price: number
+  net: number
+  done: boolean
+  assignment: {
+    provider: Provider
+    driver_id: string | null
+    driver_name: string | null
+    vehicle_name: string | null
+    modality: Modality | null
+    external_cost: number | null
+  } | null
+  settlement: Settlement | null
+  // The reservation's price was edited after the trip finished.
+  price_changed: boolean
+}
+
 // Why a finished leg has no numbers yet.
 export type UnsettledReason = 'no_assignment' | 'no_cost' | 'no_type' | 'no_price' | 'no_date'
 

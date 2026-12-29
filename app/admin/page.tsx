@@ -11,7 +11,7 @@ import MileTierEditor from '@/components/admin/MileTierEditor'
 import BookingPausesPanel from '@/components/admin/BookingPausesPanel'
 import DriversPanel from '@/components/admin/DriversPanel'
 import TripAssignmentModal from '@/components/admin/TripAssignmentModal'
-import TripProfitPanel from '@/components/admin/TripProfitPanel'
+import TripsSheet from '@/components/admin/TripsSheet'
 import { money, UNSETTLED_LABELS, type CommissionRate, type Driver, type Leg, type TripAssignment, type UnsettledReason, type Vehicle } from '@/lib/driverSplit'
 import { CalendarDatePicker, CalendarRangeFilter } from '@/components/CalendarPicker'
 import { useToast } from '@/components/ui/Toast'
@@ -176,7 +176,7 @@ interface Review {
 }
 
 
-type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'profit' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
+type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'trips' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
 
 type SidebarItem = { key: TabKey; label: string; icon: React.ReactNode; getBadge?: () => number }
 
@@ -523,7 +523,7 @@ export default function AdminPage() {
   const [tripAssignments, setTripAssignments] = useState<TripAssignment[]>([])
   const [assigningLeadId, setAssigningLeadId] = useState<string | null>(null)
   const [olderLead, setOlderLead] = useState<Lead | null>(null)
-  const [profitRefresh, setProfitRefresh] = useState(0)
+  const [tripsRefresh, setTripsRefresh] = useState(0)
 
   const [qrSlug, setQrSlug] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
@@ -2419,7 +2419,7 @@ export default function AdminPage() {
     }
   }
 
-  // Trip Profit can point at a reservation older than the ones loaded here.
+  // The Trips sheet can point at a reservation older than the ones loaded here.
   async function openTrip(leadId: string) {
     if (!leads.some(l => l.id === leadId) && !dispatchLeads?.some(l => l.id === leadId)) {
       const res = await fetch(`/api/leads?id=${leadId}`, { headers: { authorization: `Bearer ${password}` }, cache: 'no-store' })
@@ -2463,6 +2463,7 @@ export default function AdminPage() {
       items: [
         { key: 'bookings', label: 'Reservations', icon: <IconBookings /> },
         { key: 'dispatch', label: 'Dispatch', icon: <IconDispatch /> },
+        { key: 'trips', label: 'Trips', icon: <DollarSign size={20} /> },
         { key: 'availability', label: 'Availability / Pauses', icon: <IconPause /> },
         { key: 'drivers', label: 'Drivers', icon: <IconDrivers /> },
       ] as SidebarItem[]
@@ -2483,7 +2484,6 @@ export default function AdminPage() {
         { key: 'reviews', label: 'Reviews', icon: <IconReviews />, getBadge: () => reviews.filter(r => r.status === 'pending').length },
         { key: 'revenue', label: 'Revenue Dashboard', icon: <IconRevenue /> },
         { key: 'reports', label: 'Income Report', icon: <Receipt size={20} /> },
-        { key: 'profit', label: 'Trip Profit', icon: <DollarSign size={20} /> },
       ] as SidebarItem[]
     }
   ]
@@ -5988,12 +5988,24 @@ export default function AdminPage() {
           />
         )}
 
-        {/* ------- TRIP PROFIT TAB ------- */}
-        {activeTab === 'profit' && (
-          <TripProfitPanel
+        {/* ------- TRIPS TAB ------- */}
+        {activeTab === 'trips' && (
+          <TripsSheet
             password={password}
-            refreshKey={`${profitRefresh}-${lastRefreshedAt}`}
+            refreshKey={`${tripsRefresh}-${lastRefreshedAt}`}
+            drivers={drivers}
+            vehicles={vehicles}
+            rates={commissionRates}
             onOpenTrip={openTrip}
+            onAssigned={(leadId, leg, a) => setTripAssignments(prev => {
+              const rest = prev.filter(x => !(x.lead_id === leadId && x.leg === leg))
+              return a ? [...rest, a] : rest
+            })}
+            onDone={(leadId, leg, done) => {
+              const apply = (l: Lead) => (l.id === leadId ? { ...l, [leg === 'return' ? 'return_done' : 'outbound_done']: done } : l)
+              setLeads(prev => prev.map(apply))
+              setDispatchLeads(prev => prev && prev.map(apply))
+            }}
             notify={toast}
             confirm={confirmDialog}
           />
@@ -6470,7 +6482,7 @@ export default function AdminPage() {
                     const legs = own.filter(a => a.driver_id === driver.id).map(a => a.leg)
                     openWhatsApp(driver.phone, buildDriverMessage(lead, driver.name.trim(), legs))
                   }}
-                  onClose={() => { setAssigningLeadId(null); setProfitRefresh(n => n + 1) }}
+                  onClose={() => { setAssigningLeadId(null); setTripsRefresh(n => n + 1) }}
                   notify={toast}
                 />
               )
