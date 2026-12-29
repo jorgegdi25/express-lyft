@@ -12,7 +12,7 @@ import BookingPausesPanel from '@/components/admin/BookingPausesPanel'
 import DriversPanel from '@/components/admin/DriversPanel'
 import TripAssignmentModal from '@/components/admin/TripAssignmentModal'
 import TripsSheet from '@/components/admin/TripsSheet'
-import { money, UNSETTLED_LABELS, type CommissionRate, type Driver, type Leg, type TripAssignment, type UnsettledReason, type Vehicle } from '@/lib/driverSplit'
+import { money, resolveModality, UNSETTLED_LABELS, type CommissionRate, type Driver, type Leg, type TripAssignment, type UnsettledReason, type Vehicle } from '@/lib/driverSplit'
 import { CalendarDatePicker, CalendarRangeFilter } from '@/components/CalendarPicker'
 import { useToast } from '@/components/ui/Toast'
 import { useConfirm } from '@/components/ui/ConfirmDialog'
@@ -2378,13 +2378,20 @@ export default function AdminPage() {
   // Uber counts as covered; a round trip needs both legs covered.
   const isFullyAssigned = (l: { id: string; trip_type?: string }) =>
     !!assignmentFor(l.id, 'outbound') && (l.trip_type !== 'round-trip' || !!assignmentFor(l.id, 'return'))
-  const assignmentSummary = (l: { id: string; trip_type?: string }) => {
-    const out = assigneeName(assignmentFor(l.id, 'outbound'))
-    if (l.trip_type !== 'round-trip') return out || 'Assign driver'
-    const ret = assigneeName(assignmentFor(l.id, 'return'))
-    if (!out && !ret) return 'Assign drivers'
-    return out === ret ? out! : `${out || 'Unassigned'} / ${ret || 'Unassigned'}`
+  // Says what a name means: whose car it is, or what Uber charged.
+  const assigneeDetail = (a: TripAssignment | undefined) => {
+    if (!a) return null
+    if (a.provider === 'uber') return a.external_cost === null || a.external_cost === undefined ? 'Price missing' : `Charged ${money(Number(a.external_cost))}`
+    const modality = a.modality ?? resolveModality(vehicles.find(v => v.id === a.vehicle_id), drivers.find(d => d.id === a.driver_id)?.modality ?? null)
+    return modality === 'own_vehicle' ? 'Driver, own car' : modality === 'company_vehicle' ? 'Driver, company car' : 'Driver, type not set'
   }
+  const renderAssignee = (a: TripAssignment | undefined, legLabel?: string) => (
+    <span className="block min-w-0">
+      {legLabel && <span className="block text-[10px] font-normal text-[var(--text-muted)]">{legLabel}</span>}
+      <span className="block truncate">{assigneeName(a) || '+ Choose'}</span>
+      {a && <span className="block text-[10px] font-normal text-[var(--text-muted)]">{assigneeDetail(a)}</span>}
+    </span>
+  )
 
   const legDone = (l: Lead, isReturn: boolean) => !!(isReturn ? l.return_done : l.outbound_done)
 
@@ -2839,7 +2846,7 @@ export default function AdminPage() {
                 <AlertTriangle size={12} className="shrink-0" />
                 <span className="font-semibold tracking-wide">QuickBooks Failing</span>
               </span>
-              <span className="pl-5 text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              <span className="pl-5 text-[10px] leading-snug [overflow-wrap:anywhere]" style={{ color: 'var(--text-muted)' }}>
                 {qbStatusDetail.environment === 'sandbox'
                   ? 'Pointed at sandbox — set QUICKBOOKS_ENVIRONMENT=production and redeploy.'
                   : qbStatusDetail.error.slice(0, 120)}
@@ -5348,8 +5355,9 @@ export default function AdminPage() {
                     </div>
 
                     <div onClick={(e) => e.stopPropagation()} className="flex flex-col items-end gap-1.5">
+                      <span className="w-[150px] text-[11px] text-[var(--text-muted)]">Customer status</span>
                       <Select
-                        ariaLabel="Lead status"
+                        ariaLabel="Customer status"
                         size="sm"
                         value={l.status || 'new'}
                         onChange={(v) => updateLead(l.id, { status: v })}
@@ -5358,16 +5366,19 @@ export default function AdminPage() {
                         className="w-[150px]"
                       />
 
+                      <span className="w-[150px] text-[11px] text-[var(--text-muted)] mt-1">Driver or Uber</span>
                       <button
                         type="button"
                         onClick={() => setAssigningLeadId(l.id)}
-                        title="Assign a driver or Uber"
-                        className="w-[150px] truncate text-left px-2.5 py-1.5 rounded-lg text-[11px] font-bold hover:brightness-125 transition-all"
+                        title="Choose a driver or Uber"
+                        className="w-[150px] flex flex-col gap-1.5 text-left px-2.5 py-1.5 rounded-lg text-[11px] font-bold hover:brightness-125 transition-all"
                         style={assignmentsByLead.has(l.id)
                           ? { background: '#B8960C15', color: 'var(--gold-light)', border: '1px solid #B8960C40' }
                           : { background: DEFAULT_STATUS_TONE.bg, color: DEFAULT_STATUS_TONE.fg, border: `1px solid ${DEFAULT_STATUS_TONE.border}` }}
                       >
-                        {assignmentSummary(l)}
+                        {l.trip_type === 'round-trip'
+                          ? <>{renderAssignee(assignmentFor(l.id, 'outbound'), 'Outbound')}{renderAssignee(assignmentFor(l.id, 'return'), 'Return')}</>
+                          : renderAssignee(assignmentFor(l.id, 'outbound'))}
                       </button>
 
                       <div className="flex items-center gap-2 mt-0.5">
@@ -6334,7 +6345,7 @@ export default function AdminPage() {
 
                 const renderTripRow = ({ lead, date: legDate, time: legTime, isReturn }: DispatchLeg) => {
                   const done = legDone(lead, isReturn)
-                  const assignee = assigneeName(assignmentFor(lead.id, isReturn ? 'return' : 'outbound'))
+                  const assignment = assignmentFor(lead.id, isReturn ? 'return' : 'outbound')
                   const legFrom = isReturn ? (lead.return_pickup || lead.destination) : lead.pickup
                   const legTo = isReturn ? (lead.return_destination || lead.pickup) : lead.destination
                   const statusLabel = LEAD_STATUS_OPTIONS.find(o => o.value === lead.status)?.label || (lead.status === 'hotel_b2b' ? 'Hotel B2B' : lead.status)
@@ -6345,10 +6356,13 @@ export default function AdminPage() {
                           type="button"
                           onClick={() => setLegDone(lead, isReturn ? 'return' : 'outbound', !done)}
                           title={done ? 'Mark as not done' : 'Mark trip as done'}
-                          className="w-6 h-6 rounded-md border flex items-center justify-center shrink-0 transition-colors"
-                          style={done ? { background: 'var(--gold)', borderColor: 'var(--gold)' } : { borderColor: 'var(--border-soft)' }}
+                          aria-pressed={done}
+                          className="flex flex-col items-center gap-1 shrink-0 text-[10px] text-[var(--text-muted)]"
                         >
-                          {done && <Check size={14} strokeWidth={3} color="var(--bg-deep)" />}
+                          <span className="w-6 h-6 rounded-md border flex items-center justify-center transition-colors" style={done ? { background: 'var(--gold)', borderColor: 'var(--gold)' } : { borderColor: 'var(--text-faint)' }}>
+                            {done && <Check size={14} strokeWidth={3} color="var(--bg-deep)" />}
+                          </span>
+                          Finished
                         </button>
                         <div className="w-16 h-16 bg-[var(--bg-deep)] rounded flex flex-col items-center justify-center border border-[var(--border-soft)] shrink-0">
                           <span className="text-xs text-[var(--text-muted)] uppercase">{formatDateUS(legDate)}</span>
@@ -6362,17 +6376,18 @@ export default function AdminPage() {
                           </p>
                         </button>
                       </div>
-                      <div className="text-right shrink-0">
+                      <div className="shrink-0 w-[120px] sm:w-[150px]">
+                        <span className="block text-[11px] text-[var(--text-muted)] mb-1">Driver or Uber</span>
                         <button
                           type="button"
                           onClick={() => setAssigningLeadId(lead.id)}
-                          title="Assign a driver or Uber"
-                          className="px-3 py-1.5 rounded-full border text-xs font-bold hover:brightness-125 transition-all"
-                          style={assignee
+                          title="Choose a driver or Uber"
+                          className="w-full text-left px-3 py-1.5 rounded-lg border text-xs font-bold hover:brightness-125 transition-all"
+                          style={assignment
                             ? { borderColor: 'var(--gold)', background: 'rgba(184,150,12,0.1)', color: 'var(--gold-light)' }
                             : { borderColor: 'var(--border-soft)', background: '#222', color: 'var(--text-muted)' }}
                         >
-                          {assignee || 'Assign'}
+                          {renderAssignee(assignment)}
                         </button>
                       </div>
                     </div>
