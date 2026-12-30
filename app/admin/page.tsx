@@ -12,6 +12,7 @@ import BookingPausesPanel from '@/components/admin/BookingPausesPanel'
 import DriversPanel from '@/components/admin/DriversPanel'
 import TripAssignmentModal from '@/components/admin/TripAssignmentModal'
 import TripsSheet from '@/components/admin/TripsSheet'
+import DriverReport from '@/components/admin/DriverReport'
 import { money, resolveModality, UNSETTLED_LABELS, type CommissionRate, type Driver, type Leg, type TripAssignment, type UnsettledReason, type Vehicle } from '@/lib/driverSplit'
 import { CalendarDatePicker, CalendarRangeFilter } from '@/components/CalendarPicker'
 import { useToast } from '@/components/ui/Toast'
@@ -176,7 +177,7 @@ interface Review {
 }
 
 
-type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'trips' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
+type TabKey = 'dashboard' | 'bookings' | 'drivers' | 'dispatch' | 'availability' | 'leads' | 'quotes' | 'hotel_bookings' | 'clients' | 'revenue' | 'commissions' | 'reports' | 'trips' | 'driver_report' | 'routes' | 'qr' | 'settings' | 'support' | 'websites' | 'reviews' | 'stay' | 'discounts'
 
 type SidebarItem = { key: TabKey; label: string; icon: React.ReactNode; getBadge?: () => number }
 
@@ -2471,6 +2472,7 @@ export default function AdminPage() {
         { key: 'bookings', label: 'Reservations', icon: <IconBookings /> },
         { key: 'dispatch', label: 'Dispatch', icon: <IconDispatch /> },
         { key: 'trips', label: 'Trips', icon: <DollarSign size={20} /> },
+        { key: 'driver_report', label: 'Driver Report', icon: <Receipt size={20} /> },
         { key: 'availability', label: 'Availability / Pauses', icon: <IconPause /> },
         { key: 'drivers', label: 'Drivers', icon: <IconDrivers /> },
       ] as SidebarItem[]
@@ -6013,6 +6015,7 @@ export default function AdminPage() {
             vehicles={vehicles}
             rates={commissionRates}
             onOpenTrip={openTrip}
+            onOpenReport={() => setActiveTab('driver_report')}
             onAssigned={(leadId, leg, a) => setTripAssignments(prev => {
               const rest = prev.filter(x => !(x.lead_id === leadId && x.leg === leg))
               return a ? [...rest, a] : rest
@@ -6024,6 +6027,17 @@ export default function AdminPage() {
             }}
             notify={toast}
             confirm={confirmDialog}
+          />
+        )}
+
+        {/* ------- DRIVER REPORT TAB ------- */}
+        {activeTab === 'driver_report' && (
+          <DriverReport
+            password={password}
+            refreshKey={`${tripsRefresh}-${lastRefreshedAt}`}
+            drivers={drivers}
+            onOpenTrips={() => setActiveTab('trips')}
+            notify={toast}
           />
         )}
 

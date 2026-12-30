@@ -24,16 +24,16 @@ const RED = '#f87171'
 const YELLOW = '#facc15'
 
 const keyOf = (r: { lead_id: string; leg: Leg }) => `${r.lead_id}:${r.leg}`
-const profitColor = (n: number) => (n < 0 ? RED : GREEN)
-const trips = (n: number) => `${n} trip${n === 1 ? '' : 's'}`
+export const profitColor = (n: number) => (n < 0 ? RED : GREEN)
+export const trips = (n: number) => `${n} trip${n === 1 ? '' : 's'}`
 const cents = (n: number) => Math.round(n * 100)
 const total = (list: number[]) => list.reduce((t, n) => t + cents(n), 0) / 100
-const day = (d: Date) => d.toLocaleDateString('en-CA')
-const monthRange = (offset: number) => {
+export const day = (d: Date) => d.toLocaleDateString('en-CA')
+export const monthRange = (offset: number) => {
   const now = new Date()
   return { from: day(new Date(now.getFullYear(), now.getMonth() + offset, 1)), to: day(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) }
 }
-const PRESETS = [
+export const PRESETS = [
   { label: 'Today', range: () => ({ from: day(new Date()), to: day(new Date()) }) },
   { label: 'This month', range: () => monthRange(0) },
   { label: 'Last month', range: () => monthRange(-1) },
@@ -44,13 +44,14 @@ const byTime = (a: SheetRow, b: SheetRow) => {
   return (x === y ? 0 : x < y ? -1 : 1) || a.customer_name.localeCompare(b.customer_name)
 }
 
-export default function TripsSheet({ password, refreshKey, drivers, vehicles, rates, onOpenTrip, onAssigned, onDone, notify, confirm }: {
+export default function TripsSheet({ password, refreshKey, drivers, vehicles, rates, onOpenTrip, onOpenReport, onAssigned, onDone, notify, confirm }: {
   password: string
   refreshKey: string
   drivers: Driver[]
   vehicles: Vehicle[]
   rates: CommissionRate[]
   onOpenTrip: (leadId: string) => void
+  onOpenReport: () => void
   onAssigned: (leadId: string, leg: Leg, a: TripAssignment | null) => void
   onDone: (leadId: string, leg: Leg, done: boolean) => void
   notify: (message: string, type?: 'success' | 'error' | 'info') => void
@@ -205,9 +206,12 @@ export default function TripsSheet({ password, refreshKey, drivers, vehicles, ra
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-bold mb-1" style={{ fontFamily: 'Georgia, serif' }}>Trips</h1>
-        <p className="text-sm text-[var(--text-muted)]">For each trip, choose who did it and tick when it finished. The math is done for you.</p>
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-bold mb-1" style={{ fontFamily: 'Georgia, serif' }}>Trips</h1>
+          <p className="text-sm text-[var(--text-muted)]">For each trip, choose who did it and tick when it finished. The math is done for you.</p>
+        </div>
+        <Button onClick={onOpenReport}>See driver report</Button>
       </div>
 
       {error && <p role="alert" className="text-sm" style={{ color: RED }}>{error}</p>}
